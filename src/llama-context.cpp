@@ -198,6 +198,10 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
+    // timing experiment only: LLAMA_FORCE_N_RS_SEQ gives llama-bench the rollback graphs of a speculative server
+    if (getenv("LLAMA_FORCE_N_RS_SEQ")) {
+        cparams.n_rs_seq = (uint32_t) atoi(getenv("LLAMA_FORCE_N_RS_SEQ"));
+    }
     if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
