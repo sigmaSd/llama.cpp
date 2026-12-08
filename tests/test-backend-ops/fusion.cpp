@@ -1575,6 +1575,116 @@ struct test_dsv4_hc_weights : public test_case {
     }
 };
 
+// qwen4exp hc_mix up half: silu(lo/hc) -> q8_0 matvec -> gated hc_pre, as build_hc_mix makes it
+// (lo is a view of the down+inject matvec output), so backends can fuse the chain
+struct test_hc_up_pre : public test_case {
+    const int64_t n_embd;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+
+    test_hc_up_pre(int64_t n_embd = 96, int64_t n_lo = 64, int64_t n_tokens = 3)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_PRE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return getenv("HC_TEST_NMSE") ? atof(getenv("HC_TEST_NMSE")) : 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hc = 4;
+
+        ggml_tensor * lo_inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_tokens);
+        ggml_set_name(lo_inject, "lo_inject");
+
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, hc * n_embd);
+        ggml_set_name(w_up, "w_up");
+
+        ggml_tensor * xn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(xn, "xn");
+
+        ggml_tensor * lo = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
+        lo = ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f / (float) hc));
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, xn, ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// qwen4exp build_hc_mix whole: grouped rms_norm * gamma -> down+inject matvec -> silu(lo/hc) -> up matvec ->
+// gated hc_pre. Checks the normed x and the down output too, which a fused down half writes.
+struct test_hc_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+
+    ggml_tensor * xn = nullptr;
+    ggml_tensor * lo_inject = nullptr;
+    ggml_tensor * out = nullptr;
+
+    test_hc_mix(int64_t n_embd = 96, int64_t n_lo = 64, int64_t n_tokens = 3)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_PRE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { xn, lo_inject, out }; }
+
+    // Two q8_0 matmuls through silu and sigmoid: the CPU reference rounds the activations to q8_0,
+    // the GPU one-token path keeps them float, so even the unfused graph lands near 5e-4 at n_embd 2048.
+    double max_nmse_err() override {
+        return 2e-3;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hc = 4;
+
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(gamma, "gamma");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc * n_embd, n_lo + hc);
+        ggml_set_name(w_down, "w_down_inject");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, hc * n_embd);
+        ggml_set_name(w_up, "w_up");
+
+        xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma);
+        ggml_set_name(xn, "xn");
+        ggml_tensor * xn2 = ggml_reshape_2d(ctx, xn, hc * n_embd, n_tokens);
+        ggml_tensor * xn3 = ggml_reshape_3d(ctx, xn2, n_embd, hc, n_tokens);
+
+        lo_inject = ggml_mul_mat(ctx, w_down, xn2);
+        ggml_set_name(lo_inject, "lo_inject");
+        ggml_tensor * lo = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
+        lo = ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f / (float) hc));
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+
+        out = ggml_dsv4_hc_pre_gated(ctx, xn3, ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -4280,6 +4390,20 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, false, true));
     }
+
+    // fused on Vulkan up to 8 tokens; 9 and 33 take the unfused path
+    for (int64_t n_tokens : {1, 2, 3, 4, 8, 9, 33}) {
+        test_cases.emplace_back(new test_hc_up_pre(96, 64, n_tokens));
+        test_cases.emplace_back(new test_hc_up_pre(2048, 256, n_tokens)); // Qwen4-35B-A3B
+    }
+    for (int64_t n_tokens : {1, 3, 8, 9}) {
+        test_cases.emplace_back(new test_hc_mix(96, 64, n_tokens));
+        test_cases.emplace_back(new test_hc_mix(2048, 256, n_tokens)); // Qwen4-35B-A3B
+    }
+    test_cases.emplace_back(new test_hc_mix(160, 32, 2)); // 4 streams of 160: blocks of 32 stay in one stream
+    test_cases.emplace_back(new test_hc_up_pre(100, 32, 3));   // n_embd not a multiple of the workgroup's 8
+    test_cases.emplace_back(new test_hc_up_pre(40, 512, 5));   // the largest K the fused shader takes
+    test_cases.emplace_back(new test_hc_up_pre(40, 544, 2));   // past it: unfused
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -4988,6 +5112,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 #endif
 
 void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    for (int64_t n_tokens : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_hc_up_pre(2048, 256, n_tokens));
+        test_cases.emplace_back(new test_hc_mix(2048, 256, n_tokens));
+    }
+
 
     // RMS_NORM and fused variants at decode and prefill shapes
     for (int64_t n_tokens : {1, 512}) {
