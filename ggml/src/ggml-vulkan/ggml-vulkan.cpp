@@ -21082,6 +21082,18 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
             " (" << node->src[0]->ne[0] << "," << node->src[0]->ne[1] << "," << node->src[0]->ne[2] << "," << node->src[0]->ne[3] << ")";
         return name.str();
     }
+    static const bool shapes = getenv("GGML_VK_PERF_SHAPES") != nullptr;
+    if (shapes) {
+        // every op with its shape and its first source's type and name, for finding what a CPY or SCALE is
+        std::stringstream name;
+        name << fusion_str << ggml_op_name(node->op) << " " << ggml_type_name(node->type) <<
+            "(" << node->ne[0] << "," << node->ne[1] << "," << node->ne[2] << "," << node->ne[3] << ")";
+        if (node->src[0]) {
+            name << " <- " << ggml_type_name(node->src[0]->type) << " " << node->src[0]->name;
+        }
+        name << " [" << node->name << "]";
+        return name.str();
+    }
     return fusion_str + ggml_op_name(node->op);
 }
 
