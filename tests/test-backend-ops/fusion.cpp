@@ -2434,6 +2434,146 @@ struct test_gdn_prologue : public test_case {
 };
 
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
+// the delta-net layer of qwen35/qwen4exp at decode: the q/k l2 norms (RMS_NORM + SCALE), the gate
+// softplus(alpha + dt) * a and sigmoid(beta) in front of GATED_DELTA_NET, which the Vulkan backend runs inside
+// the delta-net shader; k, the gate and beta are also read after it with `readers` 1 (DUP) or 2 (CPY of the first
+// n_pend tokens into a cache, as the pending-input copies of a rollback graph)
+struct test_gdn_prologue_fusion : public test_case {
+    const int64_t head_k;
+    const int64_t head_v;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int     readers;
+    const bool    norm; // the gated output norm after it: RMS_NORM, MUL by a weight, MUL by SIGMOID(z)
+
+    std::vector<ggml_tensor *> outs;
+
+    std::string vars() override {
+        return VARS_TO_STR6(head_k, head_v, n_seq_tokens, n_seqs, readers, norm);
+    }
+
+    test_gdn_prologue_fusion(int64_t head_k = 4, int64_t head_v = 8, int64_t n_seq_tokens = 1, int64_t n_seqs = 1, int readers = 0,
+            bool norm = false)
+        : head_k(head_k), head_v(head_v), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), readers(readers), norm(norm) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S = 128;
+        const int64_t T = n_seq_tokens;
+        const int64_t C = 2*S*head_k + S*head_v;
+        const size_t  f = sizeof(float);
+
+        // the conv output [q | k | v] and the [beta | alpha] matmul, as views like the model's
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T*n_seqs);
+        ggml_set_name(x, "x");
+        ggml_tensor * q_raw = ggml_view_4d(ctx, x, S, head_k, T, n_seqs, S*f, x->nb[1], x->nb[1]*T, 0);
+        ggml_tensor * k_raw = ggml_view_4d(ctx, x, S, head_k, T, n_seqs, S*f, x->nb[1], x->nb[1]*T, S*head_k*f);
+        ggml_tensor * v     = ggml_view_4d(ctx, x, S, head_v, T, n_seqs, S*f, x->nb[1], x->nb[1]*T, 2*S*head_k*f);
+        ggml_tensor * ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*head_v, T*n_seqs);
+        ggml_set_name(ba, "ba");
+        ggml_tensor * b_raw = ggml_view_4d(ctx, ba, 1, head_v, T, n_seqs, f, ba->nb[1], ba->nb[1]*T, 0);
+        ggml_tensor * alpha = ggml_view_3d(ctx, ba, head_v, T, n_seqs, ba->nb[1], ba->nb[1]*T, head_v*f);
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_v);
+        ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_v);
+        ggml_set_name(dt, "dt");
+        ggml_set_name(a,  "a");
+
+        const float eps = 1e-6f;
+        ggml_tensor * q = ggml_scale(ctx, ggml_rms_norm(ctx, q_raw, eps/S), 1.0f/sqrtf((float) S));
+        ggml_tensor * k = ggml_scale(ctx, ggml_rms_norm(ctx, k_raw, eps/S), 1.0f/sqrtf((float) S));
+        ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        g = ggml_reshape_4d(ctx, g, 1, head_v, T, n_seqs);
+        ggml_tensor * beta = ggml_sigmoid(ctx, b_raw);
+
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, head_v, n_seqs);
+        ggml_set_name(state, "state");
+
+        ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * out;
+        if (norm) {
+            // as build_norm_gated of qwen4exp, with z a view of the [qkv | z] matmul (token stride != S*H)
+            ggml_tensor * attn = ggml_view_4d(ctx, gdn, S, head_v, T, n_seqs, S*f, S*head_v*f, S*head_v*T*f, 0);
+            ggml_tensor * zt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S*head_v + 64, T*n_seqs);
+            ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
+            ggml_set_name(zt, "zt");
+            ggml_set_name(w, "w");
+            ggml_tensor * z = ggml_view_4d(ctx, zt, S, head_v, T, n_seqs, S*f, zt->nb[1], zt->nb[1]*T, 64*f);
+            out = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), w), ggml_sigmoid(ctx, z));
+            ggml_set_name(out, "y");
+            // read through a view, as the model's output matmul
+            ggml_tensor * wo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S*head_v, 64);
+            ggml_set_name(wo, "wo");
+            out = ggml_mul_mat(ctx, wo, ggml_reshape_2d(ctx, out, S*head_v, T*n_seqs));
+            // and the state
+            ggml_tensor * st = ggml_view_1d(ctx, gdn, S*S*head_v*n_seqs, S*head_v*T*n_seqs*f);
+            ggml_tensor * st_dup = ggml_dup(ctx, st);
+            outs = { out, st_dup };
+            out = ggml_add(ctx, ggml_sum(ctx, out), ggml_sum(ctx, st_dup));
+        } else {
+            out = ggml_dup(ctx, gdn);
+            ggml_set_name(out, "gdn_dup");
+            outs = { out };
+        }
+        ggml_tensor * sum = ggml_sum(ctx, out);
+        if (readers == 1) {
+            for (ggml_tensor * t : { k, g, beta }) {
+                ggml_tensor * d = ggml_dup(ctx, t);
+                outs.push_back(d);
+                sum = ggml_add(ctx, sum, ggml_sum(ctx, d));
+            }
+        } else if (readers == 2) {
+            // as build_recurrent_attn_replay: [S, H, n_pend, slots] caches, k at token 0, g at 0 and beta at n_pend
+            const int64_t n_pend = 3, slots = 2, slot = 1;
+            const int64_t n_st = std::min(T, n_pend);
+            ggml_tensor * ck  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, head_k, n_pend, slots*n_seqs);
+            ggml_tensor * cgb = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, head_v, 2*n_pend, slots*n_seqs);
+            ggml_set_name(ck,  "ck");
+            ggml_set_name(cgb, "cgb");
+            const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+                ggml_tensor * x_st = ggml_view_4d(ctx, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
+                ggml_tensor * dst  = ggml_view_4d(ctx, c, x->ne[0], x->ne[1], n_st, n_seqs, c->nb[1], c->nb[2], c->nb[3],
+                        slot*c->nb[3] + t0*c->nb[2]);
+                ggml_tensor * cpy = ggml_cpy(ctx, x_st, dst);
+                outs.push_back(cpy);
+                sum = ggml_add(ctx, sum, ggml_sum(ctx, cpy));
+            };
+            store(k, ck, 0);
+            store(g, cgb, 0);
+            store(beta, cgb, n_pend);
+        }
+        for (ggml_tensor * t : outs) {
+            ggml_set_output(t);
+        }
+        return sum;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_PROLOGUE_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "ba") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else if (strcmp(t->name, "dt") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else if (strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, -2.0f, -0.05f);
+            } else if (strcmp(t->name, "state") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else if (strcmp(t->name, "ck") == 0 || strcmp(t->name, "cgb") == 0) {
+                init_tensor_uniform(t, 0.0f, 0.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
 
@@ -5307,6 +5447,18 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
+    for (int64_t n_tokens : { 1, 3, 4 }) {
+        for (int readers : { 0, 1, 2 }) {
+            test_cases.emplace_back(new test_gdn_prologue_fusion(4, 8, n_tokens, 1, readers));
+            test_cases.emplace_back(new test_gdn_prologue_fusion(16, 32, n_tokens, 1, readers));
+        }
+    }
+    test_cases.emplace_back(new test_gdn_prologue_fusion(16, 32, 3, 2, 1));
+    test_cases.emplace_back(new test_gdn_prologue_fusion(16, 32, 4, 2, 2));
+    for (int64_t n_tokens : { 1, 3, 4, 8, 9 }) {
+        test_cases.emplace_back(new test_gdn_prologue_fusion(16, 32, n_tokens, 1, 2, true));
+    }
+    test_cases.emplace_back(new test_gdn_prologue_fusion(4, 8, 3, 2, 0, true));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 32,   4, 2));
