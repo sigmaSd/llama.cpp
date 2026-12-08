@@ -29,7 +29,13 @@ uint row_index(uint r, uint lane) {
     return r * LANES_PER_COLUMN + lane;
 }
 
+#ifdef GDN_PROLOGUE
+// one workgroup per head: S_V columns of LANES_PER_COLUMN lanes, so the output norm can reduce over the head
+layout(constant_id = 6) const uint WG_SIZE = 1024;
+layout(local_size_x_id = 6, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 layout(push_constant) uniform Parameters {
     uint H;
@@ -48,13 +54,35 @@ layout(push_constant) uniform Parameters {
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
     uint state_inplace;
+    // GDN_PROLOGUE: q and k come raw (l2-normalized here), g is the raw alpha and beta the raw beta
+    float eps_q, scale_q, eps_k, scale_k;
+    uint pro_write;            // bit 0: store the normalized k, bit 1: the gate, bit 2: the beta
+    uint ko1, ko2, ko3, go1, go2, go3, bo1, bo2, bo3;
+    uint k_n, g_n, b_n;
+    // GDN_PROLOGUE: q and k share binding 0, alpha and beta binding 3, the three outputs binding 11
+    uint q_base, k_base, a_base, b_base, ko_base, go_base, bo_base;
+    // q, k and v share binding 0; dt, a and the output norm weight binding 1; bit 3 of pro_write: the output
+    // RMS norm, weight and sigmoid(z) gate (z [S_V, H, T, S] with token stride z2) into binding 4
+    uint v_base, wdt_base, wa_base, wn_base, z2;
+    float eps_o;
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
+#ifdef GDN_PROLOGUE
+// g = softplus(alpha + dt_bias) * a, beta = sigmoid(beta): the ADD, SOFTPLUS, MUL and SIGMOID of the graph;
+// then the output norm weight
+layout(binding = 1) readonly  buffer WBuf     { FLOAT_TYPE data_w[];     };
+layout(binding = 2) readonly  buffer ZBuf     { FLOAT_TYPE data_z[];     };
+#else
 layout(binding = 1) readonly  buffer KBuf     { FLOAT_TYPE data_k[];     };
 layout(binding = 2) readonly  buffer VBuf     { FLOAT_TYPE data_v[];     };
+#endif
 layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
+#ifdef GDN_PROLOGUE
+layout(binding = 4) writeonly buffer YBuf     { FLOAT_TYPE data_y[];     };
+#else
 layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
+#endif
 // written when state_inplace: each thread writes back only the elements it read at the start
 layout(binding = 5)           buffer StateBuf { FLOAT_TYPE data_state[]; };
 layout(binding = 6)           buffer DstBuf   { FLOAT_TYPE data_dst[];   };
@@ -64,6 +92,29 @@ layout(binding = 7)  readonly buffer PKBuf    { FLOAT_TYPE data_pk[];    };
 layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
+
+#ifdef GDN_PROLOGUE
+#include "utils.glsl"
+
+// the graph's normalized k, gate and beta, when something besides this op reads them (the pending stores)
+layout(binding = 11) writeonly buffer OutBuf { FLOAT_TYPE data_o[];    };
+
+#define LOAD_Q(i)    data_q[q_base + (i)]
+#define LOAD_K(i)    data_q[k_base + (i)]
+#define LOAD_V(i)    data_q[v_base + (i)]
+
+const uint EPI_MAX_T = 8;
+shared FLOAT_TYPE o_sh[EPI_MAX_T * S_V];
+shared FLOAT_TYPE ssq_sh[32];
+#define LOAD_BETA(i) data_g[b_base + (i)]
+#define LOAD_G(i)    data_g[a_base + (i)]
+#else
+#define LOAD_Q(i)    data_q[i]
+#define LOAD_K(i)    data_k[i]
+#define LOAD_V(i)    data_v[i]
+#define LOAD_BETA(i) data_beta[i]
+#define LOAD_G(i)    data_g[i]
+#endif
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
@@ -130,8 +181,13 @@ void store_state(uint state_in_base, uint state_out_base, uint col, uint lane, F
 void main() {
     const uint head_id = gl_WorkGroupID.x;
     const uint seq_id = gl_WorkGroupID.y;
+#ifdef GDN_PROLOGUE
+    const uint lane = gl_LocalInvocationID.x % LANES_PER_COLUMN;
+    const uint col = gl_LocalInvocationID.x / LANES_PER_COLUMN;
+#else
     const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
     const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
+#endif
 
     const uint iq1 = head_id % neq1;
     const uint iq3 = seq_id / rq3;
@@ -205,19 +261,86 @@ void main() {
         const uint k_off = iq3 * sk3 + t * sk2 + iq1 * sk1;
         const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
         const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
-        const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
+#ifdef GDN_PROLOGUE
+        // q and k come raw: their l2 norms (RMS_NORM(x, eps) then SCALE) are reduced together with the k.state
+        // dot and applied to the reduced sums, so the norm adds no step in front of the update
+        const FLOAT_TYPE beta_val = FLOAT_TYPE(1.0) / (FLOAT_TYPE(1.0) + exp(-FLOAT_TYPE(LOAD_BETA(gb_off))));
+        const FLOAT_TYPE a_in = FLOAT_TYPE(LOAD_G(gb_off)) + FLOAT_TYPE(data_w[wdt_base + head_id]);
+        const FLOAT_TYPE g_pro = ((a_in > FLOAT_TYPE(20.0)) ? a_in : log1p(exp(a_in))) * FLOAT_TYPE(data_w[wa_base + head_id]);
+        const FLOAT_TYPE g_val = exp(g_pro);
 
         FLOAT_TYPE k_reg[ROWS_PER_LANE];
         FLOAT_TYPE q_reg[ROWS_PER_LANE];
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             const uint i = row_index(r, lane);
-            k_reg[r] = FLOAT_TYPE(data_k[k_off + i]);
-            q_reg[r] = FLOAT_TYPE(data_q[q_off + i]);
+            k_reg[r] = FLOAT_TYPE(LOAD_K(k_off + i));
+            q_reg[r] = FLOAT_TYPE(LOAD_Q(q_off + i));
+        }
+        const FLOAT_TYPE v_val = FLOAT_TYPE(LOAD_V(v_off + col));
+
+        FLOAT_TYPE ssq_q = 0.0, ssq_k = 0.0, kv_raw = 0.0;
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            ssq_q  += q_reg[r] * q_reg[r];
+            ssq_k  += k_reg[r] * k_reg[r];
+            kv_raw += s_shard[r] * k_reg[r];
+        }
+        ssq_q  = reduce_partial(ssq_q);
+        ssq_k  = reduce_partial(ssq_k);
+        kv_raw = reduce_partial(kv_raw);
+        const FLOAT_TYPE rq = inversesqrt(ssq_q / FLOAT_TYPE(S_V) + FLOAT_TYPE(eps_q)) * FLOAT_TYPE(scale_q);
+        const FLOAT_TYPE rk = inversesqrt(ssq_k / FLOAT_TYPE(S_V) + FLOAT_TYPE(eps_k)) * FLOAT_TYPE(scale_k);
+
+        // kv = sum(g * s * k_n) with k_n = rk * k
+        const FLOAT_TYPE kv_col = g_val * kv_raw * rk;
+        const FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+        const FLOAT_TYPE kd = rk * delta_col;
+
+        FLOAT_TYPE attn_partial = 0.0;
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            s_shard[r] = g_val * s_shard[r] + k_reg[r] * kd;
+            attn_partial += s_shard[r] * q_reg[r];
+        }
+        const FLOAT_TYPE attn_col = reduce_partial(attn_partial) * rq;
+        if ((pro_write & 8u) != 0 && lane == 0) {
+            o_sh[t * S_V + col] = attn_col * scale;
+        }
+        // (bit 4: the norm writes over this output)
+        if ((pro_write & 16u) == 0 && lane == 0) {
+            data_dst[attn_off + col] = attn_col * scale;
+        }
+        attn_off += S_V * H;
+
+        // one lane group per head stores what the pending-input copies read
+        if (gl_WorkGroupID.z == 0 && col == 0) {
+            if ((pro_write & 1u) != 0 && head_id < neq1 && t < k_n) {
+                const uint ko = iq3 * ko3 + t * ko2 + iq1 * ko1;
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_o[ko_base + ko + row_index(r, lane)] = rk * k_reg[r];
+                }
+            }
+            if (lane == 0) {
+                if ((pro_write & 2u) != 0 && t < g_n) {
+                    data_o[go_base + seq_id * go3 + t * go2 + head_id * go1] = g_pro;
+                }
+                if ((pro_write & 4u) != 0 && t < b_n) {
+                    data_o[bo_base + seq_id * bo3 + t * bo2 + head_id * bo1] = beta_val;
+                }
+            }
+        }
+#else
+        const FLOAT_TYPE beta_val = FLOAT_TYPE(LOAD_BETA(gb_off));
+
+        FLOAT_TYPE k_reg[ROWS_PER_LANE];
+        FLOAT_TYPE q_reg[ROWS_PER_LANE];
+        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+            const uint i = row_index(r, lane);
+            k_reg[r] = FLOAT_TYPE(LOAD_K(k_off + i));
+            q_reg[r] = FLOAT_TYPE(LOAD_Q(q_off + i));
         }
 
         FLOAT_TYPE g_exp[ROWS_PER_LANE];
         if (KDA == 0) {
-            const FLOAT_TYPE g_val = exp(FLOAT_TYPE(data_g[gb_off]));
+            const FLOAT_TYPE g_val = exp(FLOAT_TYPE(LOAD_G(gb_off)));
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 g_exp[r] = g_val;
             }
@@ -251,6 +374,7 @@ void main() {
         }
 
         attn_off += S_V * H;
+#endif
 
         if (K > 1u) {
             const int target_slot = int(n_tokens) - 1 - int(t);
@@ -267,4 +391,43 @@ void main() {
     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
         store_state(state_in_base, state_out_base, col, lane, s_shard);
     }
+
+#ifdef GDN_PROLOGUE
+    // the output norm: RMS_NORM over the head, times the weight, times sigmoid(z), as the graph's
+    // RMS_NORM, MUL, SIGMOID and MUL (at most EPI_MAX_T tokens, see ggml_vk_find_gdn_prologue)
+    if ((pro_write & 8u) != 0) {
+        barrier();
+        const uint x = gl_LocalInvocationID.x;
+        const uint rows = WG_SIZE / S_V;
+        const uint sg_per_row = S_V / SUBGROUP_SIZE;
+        for (uint t0 = 0; t0 < n_tokens; t0 += rows) {
+            const uint t = t0 + x / S_V;
+            const uint c = x % S_V;
+            const bool valid = t < n_tokens;
+            const FLOAT_TYPE o = valid ? o_sh[t * S_V + c] : FLOAT_TYPE(0.0);
+            const FLOAT_TYPE p = subgroupAdd(o * o);
+            if (subgroupElect()) {
+                ssq_sh[gl_SubgroupID] = p;
+            }
+            barrier();
+            FLOAT_TYPE tot = 0.0;
+            [[unroll]] for (uint j = 0; j < sg_per_row; j++) {
+                tot += ssq_sh[(x / S_V) * sg_per_row + j];
+            }
+            if (valid) {
+                const FLOAT_TYPE r = inversesqrt(tot / FLOAT_TYPE(S_V) + FLOAT_TYPE(eps_o));
+                const FLOAT_TYPE zv = FLOAT_TYPE(data_z[c + head_id * S_V + t * z2 + seq_id * z2 * n_tokens]);
+                const FLOAT_TYPE sg = FLOAT_TYPE(1.0) / (FLOAT_TYPE(1.0) + exp(-zv));
+                const FLOAT_TYPE y = ((r * o) * FLOAT_TYPE(data_w[wn_base + c])) * sg;
+                const uint yi = ((seq_id * n_tokens + t) * H + head_id) * S_V + c;
+                if ((pro_write & 16u) != 0) {
+                    data_dst[yi] = y;
+                } else {
+                    data_y[yi] = y;
+                }
+            }
+            barrier();
+        }
+    }
+#endif
 }
