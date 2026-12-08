@@ -3873,6 +3873,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq = 2;
         rm_stdq_int = 2;
     }
+    // experiment: GGML_VK_RM_STDQ / GGML_VK_RM_KQ override the rows per matvec workgroup
+    if (const char * e = getenv("GGML_VK_RM_STDQ")) { rm_stdq = (uint32_t) atoi(e); }
+    if (const char * e = getenv("GGML_VK_RM_KQ"))   { rm_kq   = (uint32_t) atoi(e); }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
     auto const &rm_id = [&](uint32_t rows) {
@@ -7127,6 +7130,26 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
     return ctx->device->pipeline_dequant[type];
 }
 
+// experiment: GGML_VK_DMMV_WG=small|large|heur picks the matvec workgroup size on any vendor
+// (heur: the NVIDIA rule, 4x subgroup when m is small and k >= 1024)
+static uint32_t ggml_vk_dmmv_wg_override(uint32_t dflt, ggml_type a_type, uint32_t m, uint32_t k) {
+    static const char * mode = getenv("GGML_VK_DMMV_WG");
+    if (mode == nullptr) {
+        return dflt;
+    }
+    if (strcmp(mode, "small") == 0) {
+        return DMMV_WG_SIZE_SUBGROUP;
+    }
+    if (strcmp(mode, "large") == 0) {
+        return DMMV_WG_SIZE_LARGE;
+    }
+    if (strcmp(mode, "heur") == 0) {
+        const bool large = a_type == GGML_TYPE_Q6_K ? (m < 4096 && k >= 1024) : (m <= 8192 && k >= 1024);
+        return large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
+    }
+    return dflt;
+}
+
 static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, ggml_type d_type, uint32_t num_cols, uint32_t m, uint32_t k) {
     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_BF16 || b_type == GGML_TYPE_Q8_1);
@@ -7206,6 +7229,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             }
         }
     }
+    dmmv_wg = ggml_vk_dmmv_wg_override(dmmv_wg, a_type, m, k);
 
     const size_t dst_idx = d_type == GGML_TYPE_BF16;
     if (b_type == GGML_TYPE_Q8_1) {
@@ -7300,6 +7324,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             }
         }
     }
+    dmmv_wg = ggml_vk_dmmv_wg_override(dmmv_wg, a_type, m, k);
 
     const size_t dst_idx = d_type == GGML_TYPE_BF16;
     if (b_type == GGML_TYPE_Q8_1) {
