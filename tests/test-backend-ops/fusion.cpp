@@ -2443,6 +2443,7 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const int64_t n_seqs;
     const bool    kda;
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
+    const bool    inplace; // the cpy stores the new state over the input state (a recurrent cache slot at decode)
 
     ggml_tensor * cpy_node      = nullptr;
     ggml_tensor * attn_out_node = nullptr;
@@ -2454,6 +2455,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         }
         if (n_slots > 0) {
             s += "," + VAR_TO_STR(n_slots);
+        }
+        if (inplace) {
+            s += "," + VAR_TO_STR(inplace);
         }
         return s;
     }
@@ -2467,9 +2471,11 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0)
+            bool kda = false, int64_t n_slots = 0, bool inplace = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots) {}
+          kda(kda), n_slots(n_slots), inplace(inplace) {
+        GGML_ASSERT(!inplace || n_slots == 0);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S_v = head_size;
@@ -2526,8 +2532,10 @@ struct test_gated_delta_net_cache_fusion : public test_case {
                 ggml_row_size(gdn_out->type, attn_score_elems));
 
         // recurrent cache view [D, n_seqs]
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type, D, n_seqs);
-        ggml_set_name(cache, "cache");
+        ggml_tensor * cache = inplace ? ggml_reshape_2d(ctx, state, D, n_seqs) : ggml_new_tensor_2d(ctx, type, D, n_seqs);
+        if (!inplace) {
+            ggml_set_name(cache, "cache");
+        }
         ggml_tensor * dst = ggml_view_2d(ctx, cache,
                 D, n_seqs,
                 ggml_row_size(cache->type, D), 0);
@@ -5306,6 +5314,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    // the new state over the input state, as a delta-net layer at decode and in an MTP verify step
+    for (int64_t n_tokens : { 1, 3, 63, 64 }) {
+        test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32, n_tokens, 1, false, 0, true));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 128, 1, 2, false, 0, true));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 32, 128, 3, 1, false, 0, true)); // Qwen4-35B-A3B
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64, 2, 1, true, 0, true));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

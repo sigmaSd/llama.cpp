@@ -949,6 +949,7 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t state_inplace;    // write the new state over the input state (gated_delta_net.comp only)
 };
 
 // mul_mat_vec_moe.comp. Offsets and strides are in elements (blocks for the weights).
