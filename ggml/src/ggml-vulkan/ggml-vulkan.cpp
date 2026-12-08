@@ -14188,7 +14188,10 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         src_pgb ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
+        ctx->gdn_state_inplace.count(dst) ? 1u : 0u,
     };
+    // the in-place store exists in the scan shader only; ggml_vk_find_gdn_state_inplace keeps to its token counts
+    GGML_ASSERT(pc.state_inplace == 0 || !use_cm);
 
     const std::array<uint32_t, 3> groups = use_cm ?
         std::array<uint32_t, 3>{ S_v / cm_V, n_seqs, H } : std::array<uint32_t, 3>{ H, n_seqs, S_v };
@@ -16237,6 +16240,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return false;
     }
+    if (ctx->gdn_skip_cpy.count(node)) {
+        // its GATED_DELTA_NET already wrote the state there
+        return false;
+    }
 
     VK_LOG_DEBUG("ggml_vk_build_graph(" << node << ", " << ggml_op_name(node->op) << ")");
     ctx->semaphore_idx = 0;
@@ -16304,6 +16311,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
         }
 
+        // a GATED_DELTA_NET with its state in place also writes its state source
+        const bool gdn_inplace = node->op == GGML_OP_GATED_DELTA_NET && ctx->gdn_state_inplace.count(node);
+        if (gdn_inplace && !need_sync && ggml_vk_overlaps_unsynced(node->src[5], ctx->unsynced_nodes_read)) {
+            need_sync = true;
+        }
+
         if (need_sync) {
             if (vk_enable_sync_logger) {
                 std::cerr <<  "sync" << std::endl;
@@ -16339,6 +16352,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 }
                 ctx->unsynced_nodes_read.push_back(cur_node->src[j]);
             }
+        }
+        if (gdn_inplace) {
+            ctx->unsynced_nodes_written.push_back(node->src[5]);
         }
     }
     if (vk_enable_sync_logger) {
@@ -18712,6 +18728,98 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
     return true;
 }
 
+// A GATED_DELTA_NET that reads its state from a cache slot, and a later CPY that stores the new state from its
+// output over that same slot (the delta-net layers of qwen35 and qwen4exp at decode): the shader then writes the
+// new state over its input state and the CPY is skipped, which saves a read and a write of the state
+// (2 MB a layer for Qwen4-35B-A3B). Only when nothing between them touches the slot and nothing else reads
+// the state output.
+static void ggml_vk_find_gdn_state_inplace(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    ctx->gdn_state_inplace.clear();
+    ctx->gdn_skip_cpy.clear();
+    static const bool disabled = getenv("GGML_VK_DISABLE_GDN_INPLACE") != nullptr;
+    if (disabled || ctx->device->disable_fusion) {
+        return;
+    }
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (!a->data || !b->data || a->buffer != b->buffer) {
+            return false;
+        }
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    const auto is_view_op = [](ggml_op op) {
+        return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+    };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * gdn = cgraph->nodes[i];
+        if (gdn->op != GGML_OP_GATED_DELTA_NET || !gdn->buffer) {
+            continue;
+        }
+        const ggml_tensor * v = gdn->src[2];
+        const ggml_tensor * s = gdn->src[5];
+        const int64_t S_v = v->ne[0], H = v->ne[1], n_tokens = v->ne[2], n_seqs = v->ne[3];
+        // K == 1, and few tokens: the scan shader, never the coopmat ones (ggml_vk_gated_delta_net)
+        if (ggml_get_op_params_i32(gdn, 0) != 1 || n_tokens >= 64 || gdn->type != GGML_TYPE_F32 ||
+            s->type != GGML_TYPE_F32 || !ggml_is_contiguous(s) || !s->buffer || !s->data) {
+            continue;
+        }
+        const size_t state_bytes = (size_t) (S_v * S_v * H * n_seqs) * sizeof(float);
+        const size_t state_offs  = (size_t) (S_v * H * n_tokens * n_seqs) * sizeof(float);
+        if (ggml_nbytes(s) != state_bytes) {
+            continue;
+        }
+        int cpy_idx = -1;
+        for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (n->op == GGML_OP_CPY && n->src[0]->view_src == gdn && n->src[0]->view_offs == state_offs &&
+                ggml_nbytes(n->src[0]) == state_bytes && ggml_is_contiguous(n->src[0]) &&
+                n->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(n->src[1]) &&
+                n->src[1]->buffer == s->buffer && n->src[1]->data == s->data) {
+                cpy_idx = j;
+                break;
+            }
+            if (is_view_op(n->op)) {
+                continue;
+            }
+            bool touches = overlaps(n, s);
+            for (int k = 0; k < GGML_MAX_SRC && !touches; ++k) {
+                touches = n->src[k] && overlaps(n->src[k], s);
+            }
+            if (touches) {
+                break;
+            }
+        }
+        if (cpy_idx < 0) {
+            continue;
+        }
+        // nothing but that CPY may read the state output
+        bool other_reader = false;
+        for (int j = i + 1; j < cgraph->n_nodes && !other_reader; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (j == cpy_idx || is_view_op(n->op)) {
+                continue;
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const ggml_tensor * src = n->src[k];
+                if (!src || (src != gdn && src->view_src != gdn)) {
+                    continue;
+                }
+                const size_t b0 = src == gdn ? 0 : src->view_offs;
+                if (b0 < state_offs + state_bytes && state_offs < b0 + ggml_nbytes(src)) {
+                    other_reader = true;
+                    break;
+                }
+            }
+        }
+        if (other_reader) {
+            continue;
+        }
+        ctx->gdn_state_inplace.insert(gdn);
+        ctx->gdn_skip_cpy.insert(cgraph->nodes[cpy_idx]);
+    }
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -18780,6 +18888,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->do_add_rms_partials = false;
     ctx->do_add_rms_partials_offset_calculation = false;
 
+    ggml_vk_find_gdn_state_inplace(ctx, cgraph);
+
     int last_node = cgraph->n_nodes - 1;
 
     if (ggml_vk_codegen_enabled(ctx->device)) {
@@ -18790,7 +18900,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     // If the last op in the cgraph isn't backend GPU, the command buffer doesn't get closed properly
-    while (last_node > 0 && (ggml_vk_is_empty(cgraph->nodes[last_node]) || ((cgraph->nodes[last_node]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0))) {
+    while (last_node > 0 && (ggml_vk_is_empty(cgraph->nodes[last_node]) || ((cgraph->nodes[last_node]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) ||
+                             ctx->gdn_skip_cpy.count(cgraph->nodes[last_node]))) {
         last_node -= 1;
     }
 
