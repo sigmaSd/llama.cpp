@@ -677,6 +677,26 @@ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGM
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
+// rms_norm * gamma -> q8_0 matvec (qwen4exp hc_mix down half), for a few tokens; the normed x is an output too
+static constexpr std::initializer_list<ggml_op> hc_down_norm_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_down_norm_edges {
+    { 1, 0, 0 }, // mul->src[0]     == rms_norm
+    { 2, 0, 1 }, // reshape->src[0] == mul (2d)
+    { 3, 0, 2 }, // reshape->src[0] == reshape (3d, read by hc_pre)
+    { 4, 1, 2 }, // mul_mat->src[1] == reshape (2d)
+};
+
+// silu(scale*lo) -> q8_0 matvec -> gated hc_pre (qwen4exp hc_mix up half), for a few tokens
+static constexpr std::initializer_list<ggml_op> hc_up_pre_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_up_pre_edges {
+    { 1, 0, 0 }, // silu->src[0]    == scale
+    { 2, 1, 1 }, // mul_mat->src[1] == silu
+    { 3, 0, 2 }, // reshape->src[0] == mul_mat
+    { 4, 1, 3 }, // hc_pre->src[1]  == reshape (gate)
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
@@ -1119,6 +1139,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_hc_up_pre_q8_0[mul_mat_vec_max_cols];
+    vk_pipeline pipeline_hc_down_norm_q8_0[mul_mat_vec_max_cols];
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
@@ -1606,6 +1628,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_up_pre {};
+    bool fused_hc_down_norm {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
