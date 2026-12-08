@@ -950,7 +950,18 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
     uint32_t state_inplace;    // write the new state over the input state (gated_delta_net.comp only)
+    // the prologue variant (gated_delta_net.comp with GDN_PROLOGUE), see ggml_vk_find_gdn_prologue
+    float eps_q, scale_q, eps_k, scale_k;
+    uint32_t pro_write;        // bit 0: store the normalized k, bit 1: the gate, bit 2: the beta
+    uint32_t ko1, ko2, ko3, go1, go2, go3, bo1, bo2, bo3; // their strides in floats
+    uint32_t k_n, g_n, b_n;    // and the tokens stored
+    // q and k share binding 0, alpha and beta binding 3, the three outputs binding 11: offsets in floats
+    uint32_t q_base, k_base, a_base, b_base, ko_base, go_base, bo_base;
+    // q, k and v share binding 0, dt, a and the output norm weight binding 1; the output norm's z token stride
+    uint32_t v_base, wdt_base, wa_base, wn_base, z2;
+    float eps_o;
 };
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 256);
 
 // mul_mat_vec_moe.comp. Offsets and strides are in elements (blocks for the weights).
 struct vk_op_moe_vec_push_constants {
