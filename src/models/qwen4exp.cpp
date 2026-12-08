@@ -3,9 +3,17 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include "ggml-backend.h"
+
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <vector>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -641,6 +649,101 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
+// Reduced-vocabulary draft head (as in FR-Spec): the MTP draft reads only the output rows of the N tokens
+// listed first in LLAMA_MTP_DRAFT_VOCAB (one id per line, most useful first; LLAMA_MTP_DRAFT_N, default
+// 49152), instead of the whole 248k-row head. With LLAMA_MTP_DRAFT_N alone: the control tokens, then the lowest
+// ids, since BPE merges are roughly in order of frequency. The other logits are -inf, so a draft never proposes them;
+// the verify step still uses the full head, so the output is unchanged, only acceptance can drop.
+struct qwen4exp_draft_head {
+    ggml_context *        ctx  = nullptr;
+    ggml_backend_buffer_t buf  = nullptr;
+    ggml_tensor *         head = nullptr; // [n_embd, N], the output head's type
+    ggml_tensor *         ids  = nullptr; // I32 [N]
+};
+
+static const qwen4exp_draft_head * qwen4exp_get_draft_head(const llama_model & model) {
+    static std::mutex mtx;
+    static std::map<const llama_model *, qwen4exp_draft_head> cache;
+
+    const char * path  = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    const char * env_n = getenv("LLAMA_MTP_DRAFT_N");
+    if ((path == nullptr && env_n == nullptr) || model.output == nullptr || model.output->buffer == nullptr) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(&model);
+    if (it != cache.end()) {
+        return it->second.head ? &it->second : nullptr;
+    }
+    qwen4exp_draft_head & dh = cache[&model];
+
+    const ggml_tensor * out     = model.output;
+    const int64_t       n_vocab = out->ne[1];
+    const int64_t       n_want  = std::min<int64_t>(env_n ? atoll(env_n) : 49152, n_vocab);
+
+    std::vector<int32_t> ids;
+    std::vector<bool>    seen(n_vocab, false);
+    auto add = [&](long long id) {
+        if ((int64_t) ids.size() < n_want && id >= 0 && id < n_vocab && !seen[id]) {
+            seen[id] = true;
+            ids.push_back((int32_t) id);
+        }
+    };
+    if (path != nullptr) {
+        std::ifstream f(path);
+        for (long long id; (int64_t) ids.size() < n_want && f >> id; ) {
+            add(id);
+        }
+    } else {
+        // the output head can have more rows than the vocab has tokens (padding)
+        const int64_t n_tokens = std::min<int64_t>(n_vocab, model.vocab.n_tokens());
+        for (int64_t id = 0; id < n_tokens; ++id) {
+            if (model.vocab.is_control((llama_token) id)) {
+                add(id);
+            }
+        }
+        for (int64_t id = 0; id < n_tokens && (int64_t) ids.size() < n_want; ++id) {
+            add(id);
+        }
+    }
+    if (ids.empty()) {
+        LLAMA_LOG_WARN("%s: no token ids%s%s, using the full draft head\n", __func__, path ? " in " : "", path ? path : "");
+        return nullptr;
+    }
+    const int64_t n = ids.size();
+
+    const size_t row = ggml_row_size(out->type, out->ne[0]);
+    // read in pieces: a backend's staging buffer grows to the largest single transfer and stays
+    std::vector<uint8_t> full(ggml_nbytes(out));
+    for (size_t off = 0; off < full.size(); off += 16u << 20) {
+        ggml_backend_tensor_get(out, full.data() + off, off, std::min<size_t>(16u << 20, full.size() - off));
+    }
+    std::vector<uint8_t> sub(row * n);
+    for (int64_t i = 0; i < n; ++i) {
+        memcpy(sub.data() + i*row, full.data() + (size_t) ids[i]*row, row);
+    }
+
+    ggml_init_params ip = { 2*ggml_tensor_overhead(), nullptr, true };
+    dh.ctx  = ggml_init(ip);
+    dh.head = ggml_new_tensor_2d(dh.ctx, out->type, out->ne[0], n);
+    dh.ids  = ggml_new_tensor_1d(dh.ctx, GGML_TYPE_I32, n);
+    ggml_set_name(dh.head, "mtp_draft_head");
+    ggml_set_name(dh.ids,  "mtp_draft_ids");
+    dh.buf = ggml_backend_alloc_ctx_tensors_from_buft(dh.ctx, ggml_backend_buffer_get_type(out->buffer));
+    if (dh.buf == nullptr) {
+        dh.head = nullptr;
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(dh.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(dh.head, sub.data(), 0, sub.size());
+    ggml_backend_tensor_set(dh.ids,  ids.data(), 0, n*sizeof(int32_t));
+
+    LLAMA_LOG_INFO("%s: MTP draft head over %" PRId64 " of %" PRId64 " tokens (%.1f MiB of %.1f MiB)\n", __func__,
+            n, n_vocab, sub.size()/1048576.0, full.size()/1048576.0);
+    return &dh;
+}
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -731,7 +834,24 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // (a draft pass that only fills the MTP cache has no output rows: nothing to scatter)
+    const qwen4exp_draft_head * dh = cur->ne[1] > 0 ? qwen4exp_get_draft_head(model) : nullptr;
+    if (dh) {
+        const int64_t n_sub   = dh->head->ne[1];
+        const int64_t n_vocab = model.output->ne[1];
+        const int64_t nt      = cur->ne[1];
+
+        ggml_tensor * sub = ggml_mul_mat(ctx0, dh->head, cur); // [n_sub, nt]
+        cb(sub, "mtp_draft_logits", -1);
+
+        // a [1, n_vocab, nt] row of -inf, then each kept logit into its token's place
+        ggml_tensor * all = ggml_repeat_4d(ctx0, ggml_view_1d(ctx0, sub, 1, 0), 1, n_vocab, nt, 1);
+        all = ggml_fill_inplace(ctx0, all, -INFINITY);
+        all = ggml_set_rows(ctx0, all, ggml_reshape_3d(ctx0, sub, 1, n_sub, nt), dh->ids);
+        cur = ggml_reshape_2d(ctx0, all, n_vocab, nt);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
