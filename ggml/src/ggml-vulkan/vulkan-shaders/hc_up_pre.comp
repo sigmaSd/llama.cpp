@@ -1,0 +1,126 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+#include "types.glsl"
+
+// The up half of a hyper-connection mix (qwen4exp build_hc_mix) in one dispatch, for a few tokens
+// (an MTP verify step). It stands for SCALE -> SILU -> MUL_MAT(q8_0) -> DSV4_HC_PRE (gated):
+//
+//   act[k, t]  = silu(scale_lo * lo[k, t])                                k < K
+//   gate[r, t] = sum_k W[k, r] * act[k, t]                                W is q8_0, K x (HC*n_embd)
+//   dst[e, t]  = scale_out * sum_s x[e, s, t] * sigmoid(gate[s*n_embd + e, t])
+//
+// A workgroup does E_PER_WG elements e, that is HC*E_PER_WG gate rows, LANES threads per row.
+
+layout(constant_id = 0) const uint NUM_COLS = 1;
+
+#define HC 4
+#define LANES 8
+#define E_PER_WG 8
+#define ROWS_PER_WG (HC * E_PER_WG)
+#define BLOCK_SIZE (ROWS_PER_WG * LANES)
+#define K_MAX 512
+// one pad float per 32 so the LANES threads of a row, 32 values apart, hit different LDS banks
+#define K_PAD (K_MAX + K_MAX / 32)
+#define ACT(t, k) ((t) * K_PAD + (k) + ((k) >> 5))
+
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_embd;
+    uint K;
+    uint a_offset;                       // blocks
+    uint lo_offset; uint lo_stride;      // elements
+    uint x_offset; uint nbx0; uint nbx1; uint nbx2;
+    uint d_offset; uint nbd0; uint nbd1;
+    float scale_lo;
+    float scale_out;
+} p;
+
+layout(binding = 0) readonly buffer A { block_q8_0_packed16 data_a[]; };
+layout(binding = 1) readonly buffer LO { float data_lo[]; };
+layout(binding = 2) readonly buffer X { float data_x[]; };
+layout(binding = 3) writeonly buffer D { float data_d[]; };
+
+shared float sh_act[NUM_COLS * K_PAD];
+shared float sh_red[NUM_COLS * BLOCK_SIZE];
+shared float sh_w[NUM_COLS * ROWS_PER_WG];
+
+void main() {
+    const uint tid       = gl_LocalInvocationID.x;
+    const uint lane      = tid % LANES;
+    const uint row_local = tid / LANES;
+    const uint s         = row_local % HC;
+    const uint e_local   = row_local / HC;
+    const uint e         = gl_WorkGroupID.x * E_PER_WG + e_local;
+
+    for (uint i = tid; i < NUM_COLS * p.K; i += BLOCK_SIZE) {
+        const uint t = i / p.K;
+        const uint k = i % p.K;
+        const float v = p.scale_lo * data_lo[p.lo_offset + t * p.lo_stride + k];
+        sh_act[ACT(t, k)] = v / (1.0 + exp(-v));
+    }
+    barrier();
+
+    float acc[NUM_COLS];
+    [[unroll]] for (uint t = 0; t < NUM_COLS; ++t) {
+        acc[t] = 0.0;
+    }
+
+    if (e < p.n_embd) {
+        const uint nb  = p.K / 32;
+        const uint row = p.a_offset + (s * p.n_embd + e) * nb;
+        for (uint ib = lane; ib < nb; ib += LANES) {
+            const float d = float(data_a[row + ib].d);
+            float part[NUM_COLS];
+            [[unroll]] for (uint t = 0; t < NUM_COLS; ++t) {
+                part[t] = 0.0;
+            }
+            [[unroll]] for (uint j = 0; j < 16; ++j) {
+                const i8vec2 q = unpack8(int32_t(data_a[row + ib].qs[j])).xy;
+                [[unroll]] for (uint t = 0; t < NUM_COLS; ++t) {
+                    const uint k = ACT(t, ib * 32 + 2 * j);
+                    part[t] = fma(float(q.x), sh_act[k], part[t]);
+                    part[t] = fma(float(q.y), sh_act[k + 1], part[t]);
+                }
+            }
+            [[unroll]] for (uint t = 0; t < NUM_COLS; ++t) {
+                acc[t] = fma(d, part[t], acc[t]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint t = 0; t < NUM_COLS; ++t) {
+        sh_red[t * BLOCK_SIZE + tid] = acc[t];
+    }
+    barrier();
+
+    if (lane == 0) {
+        [[unroll]] for (uint t = 0; t < NUM_COLS; ++t) {
+            float g = 0.0;
+            [[unroll]] for (uint l = 0; l < LANES; ++l) {
+                g += sh_red[t * BLOCK_SIZE + tid + l];
+            }
+            float w = 0.0;
+            if (e < p.n_embd) {
+                w = data_x[p.x_offset + e * p.nbx0 + s * p.nbx1 + t * p.nbx2] / (1.0 + exp(-g));
+            }
+            sh_w[t * ROWS_PER_WG + row_local] = w;
+        }
+    }
+    barrier();
+
+    if (tid < NUM_COLS * E_PER_WG) {
+        const uint t  = tid / E_PER_WG;
+        const uint el = tid % E_PER_WG;
+        const uint eo = gl_WorkGroupID.x * E_PER_WG + el;
+        if (eo < p.n_embd) {
+            float sum = 0.0;
+            [[unroll]] for (uint h = 0; h < HC; ++h) {
+                sum += sh_w[t * ROWS_PER_WG + el * HC + h];
+            }
+            data_d[p.d_offset + eo * p.nbd0 + t * p.nbd1] = p.scale_out * sum;
+        }
+    }
+}
