@@ -7,9 +7,10 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
-// invocations per superblock. with many columns, 8 invocations need too many
-// registers and spill, so use 16 to halve the per-invocation B working set
-const uint TPB = NUM_COLS <= 4 ? 8 : 16;
+// invocations per superblock. 16 halves the serial work per invocation: on RDNA3 the
+// MoE down shape (k=512, two superblocks a row) runs 34% faster than with 8, and with
+// many columns 8 invocations need too many registers and spill anyway
+const uint TPB = 16;
 const uint NL  = 32 / TPB; // l steps per invocation
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
