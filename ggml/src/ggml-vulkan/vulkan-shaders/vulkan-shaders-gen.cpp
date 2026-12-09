@@ -923,6 +923,7 @@ void process_shaders() {
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+    string_to_spv("dsv4_hc_post_norm_f32", "dsv4_hc_post.comp", {{"HC_NORM", "1"}});
     string_to_spv("hc_up_pre_q8_0",   "hc_up_pre.comp",    {{"DATA_A_Q8_0", "1"}});
     string_to_spv("hc_down_norm_q8_0", "hc_down_norm.comp", {{"DATA_A_Q8_0", "1"}});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
