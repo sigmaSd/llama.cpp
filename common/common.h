@@ -353,6 +353,7 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    float p_chain = 0.0f; // MTP: stop a draft once the product of its tokens' probabilities falls below this
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 

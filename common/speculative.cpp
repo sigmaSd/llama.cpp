@@ -2316,6 +2316,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<float> chain_p(n_seq, 1.0f); // product of the drafted tokens' probabilities so far
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2404,6 +2405,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
+                    drafting[seq_id] = false;
+                    n_drafting--;
+
+                    continue;
+                }
+
+                // a deep draft runs on only while all of it is still likely to be accepted
+                chain_p[seq_id] *= cur_p->data[0].p;
+                if (params.p_chain > 0.0f && chain_p[seq_id] < params.p_chain) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
