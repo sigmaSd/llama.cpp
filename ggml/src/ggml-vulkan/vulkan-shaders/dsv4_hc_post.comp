@@ -1,6 +1,10 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : require
+#ifdef HC_NORM
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
 
 // Fan one stream back out to hc streams and add the combination-weighted
 // residuals:
@@ -11,6 +15,11 @@
 // HAS_COMB == 0: identity mixing, each stream keeps its own residual:
 //
 //   dst[i0, idst, it] = x[i0, it]*post[idst, it] + residual[i0, idst, it]
+//
+// HC_NORM: one workgroup per token also writes the grouped RMS norm of dst times gamma
+// (qwen4exp hc_mix: rms_norm over each stream of n_embd, then * gamma[n_embd, hc]):
+//
+//   xn[i0, idst, it] = dst[i0, idst, it] * rsqrt(mean_i0(dst[., idst, it]^2) + eps) * gamma[i0, idst]
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 256;
 layout(constant_id = 1) const uint HAS_COMB = 1;
@@ -37,6 +46,13 @@ layout(push_constant) uniform parameter
     uint gate;               // post = gate_scale_out*sigmoid(gate_scale_in*p)
     float gate_scale_in;
     float gate_scale_out;
+
+    // HC_NORM only
+    uint nbg0; uint nbg1;              // gamma
+    uint nbn0; uint nbn1; uint nbn2;   // normed out
+    uint g_offset;
+    uint n_offset;
+    float eps;
 };
 
 layout(binding = 0, std430) readonly buffer X { float data_x[]; };
@@ -44,12 +60,62 @@ layout(binding = 1, std430) readonly buffer R { float data_r[]; };
 layout(binding = 2, std430) readonly buffer P { float data_p[]; };
 layout(binding = 3, std430) readonly buffer C { float data_c[]; };
 layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+#ifdef HC_NORM
+layout(binding = 5, std430) readonly buffer G { float data_g[]; };
+layout(binding = 6, std430) writeonly buffer N { float data_n[]; };
+#endif
 
 const uint hc = 4;
 
 shared float post_s[hc];
 shared float comb_s[hc * hc];
 
+#ifdef HC_NORM
+// one workgroup per stream and token: the norm is per stream. n_embd <= MAXK*BLOCK_SIZE, checked by the fusion
+const uint MAXK = 8;
+// one partial sum per subgroup: BLOCK_SIZE of them at most (subgroups of 1)
+shared float ss_s[BLOCK_SIZE];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint idst = gl_WorkGroupID.x;
+    const uint it   = gl_WorkGroupID.y;
+
+    const float p = data_p[p_offset + idst * nbp0 + it * nbp1];
+    const float post = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
+
+    float v[MAXK];
+    float ss = 0.0f;
+    [[unroll]] for (uint k = 0; k < MAXK; ++k) {
+        const uint i0 = k * BLOCK_SIZE + tid;
+        if (i0 < n_embd) {
+            const float result = fma(data_x[x_offset + i0 * nbx0 + it * nbx1], post,
+                                     data_r[r_offset + i0 * nbr0 + idst * nbr1 + it * nbr2]);
+            v[k] = result;
+            ss = fma(result, result, ss);
+            data_d[d_offset + i0 * nbd0 + idst * nbd1 + it * nbd2] = result;
+        }
+    }
+
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0) {
+        ss_s[gl_SubgroupID] = ss;
+    }
+    barrier();
+    float t = 0.0f;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) {
+        t += ss_s[s];
+    }
+    const float scale = inversesqrt(t / float(n_embd) + eps);
+
+    [[unroll]] for (uint k = 0; k < MAXK; ++k) {
+        const uint i0 = k * BLOCK_SIZE + tid;
+        if (i0 < n_embd) {
+            data_n[n_offset + i0 * nbn0 + idst * nbn1 + it * nbn2] = v[k] * scale * data_g[g_offset + i0 * nbg0 + idst * nbg1];
+        }
+    }
+}
+#else
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint it  = gl_WorkGroupID.y;
@@ -95,3 +161,4 @@ void main() {
         data_d[d_offset + i0 * nbd0 + idst * nbd1 + it * nbd2] = result;
     }
 }
+#endif

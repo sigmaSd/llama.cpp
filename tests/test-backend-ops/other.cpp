@@ -1861,6 +1861,49 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+// qwen4exp hc_combine followed by the next hc_mix norm: gated identity hc_post, then the grouped
+// rms_norm * gamma[n_embd, hc] of the new streams, so backends can fuse the chain; both outputs are
+// read (the streams through a scaled add), as in the model where the streams are the next residual
+struct test_hc_post_norm : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_POST_NORM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_embd, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_hc_post_norm(int64_t n_embd = 2048, int64_t n_tokens = 1)
+        : n_embd(n_embd), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(residual, "residual");
+        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+        ggml_set_name(post, "post");
+        ggml_tensor * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(gamma, "gamma");
+
+        post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 1.0f / (float) hc)), 2.0f);
+        ggml_tensor * streams = ggml_dsv4_hc_post(ctx, x, residual, post, nullptr);
+        ggml_set_name(streams, "streams");
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, streams, 1e-6f), gamma);
+        ggml_set_name(xn, "xn");
+
+        out = ggml_add(ctx, xn, ggml_scale(ctx, streams, 0.37f));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SQR
 struct test_sqr : public test_case {
     const ggml_type type;
@@ -4013,6 +4056,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
+    for (auto [n_embd, n_tokens] : std::initializer_list<std::pair<int64_t, int64_t>>{ {2048, 1}, {2048, 3}, {2048, 8}, {31, 5}, {4096, 2}, {5000, 2}, {1000, 1} }) {
+        test_cases.emplace_back(new test_hc_post_norm(n_embd, n_tokens));
+    }
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false));   // sigmoid -> scale gate chain
