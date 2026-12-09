@@ -1982,6 +1982,11 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
         }
     }
+    // the same with the i-quants and q8_0 of the Qwen4 experts, one token (b: gate/up broadcast over the 8 used)
+    for (ggml_type t : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, 1, 512));
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, true,  512, 1, 2048));
+    }
 
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
