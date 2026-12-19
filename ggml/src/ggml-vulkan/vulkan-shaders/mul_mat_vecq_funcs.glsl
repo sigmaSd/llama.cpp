@@ -412,6 +412,43 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
     return a_tile(repack4(ib_a, iqs * 4), get_dm_scale(ib_a, iqs * 4));
 }
 
+#if defined(DATA_A_Q4_K)
+// The same tile from a flat 32-bit view: a block is dm (1), scales (3), qs (32): 36 words. A thread's sub-block and
+// quarter are the same on every iteration, so the word offsets and shifts are set once (a_flat_offsets).
+#define A_FLAT_BLOCK 36u
+uint q4k_qs_off, q4k_qs_shift;
+uint q4k_sc_w, q4k_sc_sh0, q4k_sc_sh1, q4k_m_w, q4k_m_sh0, q4k_m_sh1;
+
+void a_flat_offsets(const uint ib32, const uint iqs) {
+    const uint iqs_k = ib32 * 8 + iqs * 4;
+    q4k_qs_off   = 4u + (iqs_k / 16) * 8 + (iqs_k % 8);
+    q4k_qs_shift = ((iqs_k % 16) / 8) * 4;
+
+    const uint is = iqs_k / 8;
+    const uint scalesoffs = (is & 3) * 8;
+    q4k_sc_w   = 1u + ((is < 4) ? 0u : 2u);
+    q4k_sc_sh0 = scalesoffs;
+    q4k_sc_sh1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+    q4k_m_w    = 1u + ((is < 4) ? 1u : 2u);
+    q4k_m_sh0  = (is < 4) ? scalesoffs : scalesoffs + 4;
+    q4k_m_sh1  = (is < 4) ? scalesoffs : scalesoffs + 2;
+}
+
+a_tile load_a_tile_flat(const uint base) {
+    const uint q = base + q4k_qs_off;
+    const i32vec4 qs = i32vec4((data_a_flat[q    ] >> q4k_qs_shift) & 0x0F0F0F0F,
+                               (data_a_flat[q + 1] >> q4k_qs_shift) & 0x0F0F0F0F,
+                               (data_a_flat[q + 2] >> q4k_qs_shift) & 0x0F0F0F0F,
+                               (data_a_flat[q + 3] >> q4k_qs_shift) & 0x0F0F0F0F);
+    const uint s0 = data_a_flat[base + 1];
+    const uint s1 = data_a_flat[base + 2];
+    const uint sc = ((data_a_flat[base + q4k_sc_w] >> q4k_sc_sh0) & 0xF) | ((s0 >> q4k_sc_sh1) & 0x30);
+    const uint mb = ((data_a_flat[base + q4k_m_w ] >> q4k_m_sh0 ) & 0xF) | ((s1 >> q4k_m_sh1 ) & 0x30);
+    const vec2 dm = unpackHalf2x16(data_a_flat[base]);
+    return a_tile(qs, dm * vec2(float(sc), float(mb)));
+}
+#endif
+
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
 
@@ -589,10 +626,10 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 // the same on every iteration (the column stride is a whole number of blocks), so the offsets below are set once
 // (iq3s_offsets) and a tile load is a row's block base plus constants: no per-row multiply by the 110-byte block.
 // In 16-bit words a block is d (1), qs (32), qh (4), signs (16), scales (2): 55.
-#define A_U16_BLOCK 55u
+#define A_FLAT_BLOCK 55u
 uint iq3s_off_qs, iq3s_off_qh, iq3s_qh_shift, iq3s_off_signs, iq3s_off_sc, iq3s_sc_shift;
 
-void a_u16_offsets(const uint ib32, const uint iqs) {
+void a_flat_offsets(const uint ib32, const uint iqs) {
     iq3s_off_qs    = 1u + ib32 * 4u + 2u * iqs;
     iq3s_off_qh    = 33u + ib32 / 2u;
     iq3s_qh_shift  = (ib32 & 1u) * 8u + 4u * iqs;
@@ -601,13 +638,13 @@ void a_u16_offsets(const uint ib32, const uint iqs) {
     iq3s_sc_shift  = (ib32 & 3u) * 4u;
 }
 
-a_tile load_a_tile_u16(const uint base) {
-    const uint qh    = (uint(data_a_u16[base + iq3s_off_qh]) >> iq3s_qh_shift) & 0xF;
-    const uint signs = uint(data_a_u16[base + iq3s_off_signs]);
+a_tile load_a_tile_flat(const uint base) {
+    const uint qh    = (uint(data_a_flat[base + iq3s_off_qh]) >> iq3s_qh_shift) & 0xF;
+    const uint signs = uint(data_a_flat[base + iq3s_off_signs]);
 
     a_tile t;
     [[unroll]] for (uint l = 0; l < 2; ++l) {
-        const uint qs = uint(data_a_u16[base + iq3s_off_qs + l]);
+        const uint qs = uint(data_a_flat[base + iq3s_off_qs + l]);
         const uint sg = signs >> (8 * l);
         const uint g0 = iq3s_grid[( qs       & 0xFF) | (((qh >> (2 * l    )) & 1) << 8)];
         const uint g1 = iq3s_grid[((qs >> 8) & 0xFF) | (((qh >> (2 * l + 1)) & 1) << 8)];
@@ -615,8 +652,8 @@ a_tile load_a_tile_u16(const uint base) {
         t.qs[2 * l + 1] = iq3s_signed(g1, (sg >> 4) & 0xF);
     }
 
-    const uint scale = (uint(data_a_u16[base + iq3s_off_sc]) >> iq3s_sc_shift) & 0xF;
-    t.d = unpackHalf2x16(uint(data_a_u16[base])).x * float(1 + 2 * scale);
+    const uint scale = (uint(data_a_flat[base + iq3s_off_sc]) >> iq3s_sc_shift) & 0xF;
+    t.d = unpackHalf2x16(uint(data_a_flat[base])).x * float(1 + 2 * scale);
     return t;
 }
 #endif
@@ -656,30 +693,30 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
     return t;
 }
 
-#define A_U16_BLOCK 49u
+#define A_FLAT_BLOCK 49u
 uint iq3xxs_off_qs, iq3xxs_off_aux;
 uint iq3xxs_sign_shift;
 
-void a_u16_offsets(const uint ib32, const uint iqs) {
+void a_flat_offsets(const uint ib32, const uint iqs) {
     iq3xxs_off_qs     = 1u + ib32 * 4u + 2u * iqs;
     iq3xxs_off_aux    = 33u + ib32 * 2u;
     iq3xxs_sign_shift = 14u * iqs;   // sign groups 2*iqs and 2*iqs+1, 7 bits each
 }
 
-a_tile load_a_tile_u16(const uint base) {
-    const uint aux = uint(data_a_u16[base + iq3xxs_off_aux]) | (uint(data_a_u16[base + iq3xxs_off_aux + 1]) << 16);
+a_tile load_a_tile_flat(const uint base) {
+    const uint aux = uint(data_a_flat[base + iq3xxs_off_aux]) | (uint(data_a_flat[base + iq3xxs_off_aux + 1]) << 16);
     const uint s14 = aux >> iq3xxs_sign_shift;
 
     a_tile t;
     [[unroll]] for (uint l = 0; l < 2; ++l) {
-        const uint qs = uint(data_a_u16[base + iq3xxs_off_qs + l]);
+        const uint qs = uint(data_a_flat[base + iq3xxs_off_qs + l]);
         const uint s7 = (s14 >> (7 * l)) & 0x7F;
         const uint s8 = s7 | ((bitCount(s7) & 1) << 7);
         t.qs[2 * l    ] = iq3s_signed(iq3xxs_grid[qs & 0xFF],  s8       & 0xF);
         t.qs[2 * l + 1] = iq3s_signed(iq3xxs_grid[qs >> 8  ], (s8 >> 4) & 0xF);
     }
 
-    t.d = unpackHalf2x16(uint(data_a_u16[base])).x * (0.5f + float(aux >> 28)) * 0.5f;
+    t.d = unpackHalf2x16(uint(data_a_flat[base])).x * (0.5f + float(aux >> 28)) * 0.5f;
     return t;
 }
 

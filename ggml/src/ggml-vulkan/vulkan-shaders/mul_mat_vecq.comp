@@ -34,12 +34,23 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 uint a_offset, b_offset, d_offset;
 
+// Types whose tiles load from a flat view of the weights (16- or 32-bit words), at a row base plus offsets that are
+// the same on every iteration: no multiply by the block size per row in the loop.
 #if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
-layout (binding = 0) readonly buffer A_U16 {uint16_t data_a_u16[];};
-// each row's first block, in 16-bit words (set once in compute_outputs), and the iteration's block within the row,
+#define A_FLAT
+layout (binding = 0) readonly buffer A_FLAT_BUF {uint16_t data_a_flat[];};
+#elif defined(DATA_A_Q4_K)
+#define A_FLAT
+layout (binding = 0) readonly buffer A_FLAT_BUF {uint32_t data_a_flat[];};
+#endif
+#ifdef A_FLAT
+// each row's first block, in words (set once in compute_outputs), and the iteration's block within the row,
 // only ever added to (so the compiler can't fold the two back into a multiply per row)
-uint a_row_u16[NUM_ROWS];
-uint a_col_u16;
+uint a_row_flat[NUM_ROWS];
+uint a_col_flat;
+// The offsets within a block only stay put when one iteration's stride is a whole number of blocks. Not so with
+// eight-lane subgroups (Intel): those take the indexed path.
+const bool a_flat_ok = (K_PER_ITER * BLOCK_SIZE) % QUANT_K == 0;
 #endif
 
 int32_t cache_b_qs[K_PER_ITER / 4];
@@ -52,18 +63,21 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     // Load and unpack the weight block once per row, then reuse it for all columns.
     a_tile a_tiles[NUM_ROWS];
     uint ibi = first_row*p.ncols;
-#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        a_tiles[n] = load_a_tile_u16(a_row_u16[n] + a_col_u16);
-    }
-    a_col_u16 += (K_PER_ITER * BLOCK_SIZE / QUANT_K) * A_U16_BLOCK;
-#else
-    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
-        ibi += p.ncols;
-        a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
-    }
+#ifdef A_FLAT
+    if (a_flat_ok) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            a_tiles[n] = load_a_tile_flat(a_row_flat[n] + a_col_flat);
+        }
+        a_col_flat += (K_PER_ITER * BLOCK_SIZE / QUANT_K) * A_FLAT_BLOCK;
+    } else
 #endif
+    {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
+            ibi += p.ncols;
+            a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
+        }
+    }
 #endif
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -138,12 +152,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
-#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
-    // col % QUANT_K stays the same: the stride (K_PER_ITER * BLOCK_SIZE) is a whole number of blocks
-    a_u16_offsets((col % QUANT_K) / 32, b_qs_idx);
-    a_col_u16 = (col / QUANT_K) * A_U16_BLOCK;
+#ifdef A_FLAT
+    // col % QUANT_K stays the same when a_flat_ok: the stride (K_PER_ITER * BLOCK_SIZE) is a whole number of blocks
+    a_flat_offsets((col % QUANT_K) / 32, b_qs_idx);
+    a_col_flat = (col / QUANT_K) * A_FLAT_BLOCK;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        a_row_u16[n] = (((first_row + n) * p.ncols) / QUANT_K + a_offset / (QUANT_K / QUANT_K_Q8_1)) * A_U16_BLOCK;
+        a_row_flat[n] = (((first_row + n) * p.ncols) / QUANT_K + a_offset / (QUANT_K / QUANT_K_Q8_1)) * A_FLAT_BLOCK;
     }
 #endif
     while (num_iters >= 4) {
