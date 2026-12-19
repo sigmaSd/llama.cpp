@@ -1517,7 +1517,7 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         result.limit_occupancy_shmem = 14 * 1024 / 16;
     }
 
-    // non-flip shader handles at most two row tiles
+    // without the token fold the non-flip shader uses at most two row tiles
     GGML_ASSERT(result.flip || result.block_rows <= 2 * coopmat_block_rows);
 
     return result;
@@ -10984,7 +10984,8 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t vsh_stride = MatBc / 4 * row_split;
     const uint32_t ksh = ((kvshstride >= vsh_stride) ? (Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
 
-    const uint32_t slope = Br * acctype;
+    // slope, plus the mask row table of folded tiles (counted always)
+    const uint32_t slope = Br * acctype + Br * (uint32_t)sizeof(uint32_t);
 
     uint32_t pvsh = 0;
     if (Br <= MatBr) {
@@ -11271,6 +11272,27 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             const vk_fa_tuning_params tall_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
             if (tall_params.block_cols == tuning_params.block_cols) {
                 fold_params = tall_params;
+            }
+        }
+        // coopmat1: a 16-row tile holds one KV head's query heads, so each token of a small batch (a speculative
+        // verify) reads the whole cache again. Size the tile for every token's rows so the cache is read once. That
+        // leaves one workgroup per KV head before split_k, so only fold when the cache is long enough to split over
+        // the whole GPU with at least four KV blocks a split.
+        static const bool disable_cm1_fold = getenv("GGML_VK_FA_CM1_FOLD_DISABLE") != nullptr;
+        const uint32_t cm1_fold_split = std::max(1u, shader_core_count * 2 / (workgroups_y * workgroups_z));
+        if (!disable_cm1_fold && tuning_params.path == FA_COOPMAT1 && !tuning_params.flip &&
+            tuning_params.block_rows < 2 * gqa_ratio && neq1 <= 8 &&
+            CEIL_DIV(KV, tuning_params.block_cols) >= 4 * cm1_fold_split) {
+            vk_fa_tuning_params p2 = tuning_params;
+            p2.q_in_regs = false;
+            // the shader has at most 8 row tiles (FA_CM1_MAX_Q_TILES in flash_attn_cm1.comp)
+            p2.block_rows = std::min(ROUNDUP_POW2(gqa_ratio * (uint32_t) neq1, 16), 8u * 16u);
+            while (p2.block_rows > tuning_params.block_rows &&
+                   !ggml_vk_flash_attn_coopmat_shmem_support(ctx->device, p2, HSK, HSV, f32acc, k_type_eff, v_type_eff)) {
+                p2.block_rows -= 16;
+            }
+            if (p2.block_rows >= 2 * gqa_ratio && p2.block_rows % gqa_ratio == 0) {
+                fold_params = p2;
             }
         }
         // the mask opt bits are read for row block 0, so it has to hold every token
