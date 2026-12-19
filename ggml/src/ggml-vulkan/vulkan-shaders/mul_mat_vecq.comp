@@ -34,6 +34,14 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 uint a_offset, b_offset, d_offset;
 
+#if defined(DATA_A_IQ3_S)
+layout (binding = 0) readonly buffer A_U16 {uint16_t data_a_u16[];};
+// each row's first block, in 16-bit words (set once in compute_outputs), and the iteration's block within the row,
+// only ever added to (so the compiler can't fold the two back into a multiply per row)
+uint a_row_u16[NUM_ROWS];
+uint a_col_u16;
+#endif
+
 int32_t cache_b_qs[K_PER_ITER / 4];
 vec2 cache_b_ds;
 
@@ -44,11 +52,18 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     // Load and unpack the weight block once per row, then reuse it for all columns.
     a_tile a_tiles[NUM_ROWS];
     uint ibi = first_row*p.ncols;
+#if defined(DATA_A_IQ3_S)
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        a_tiles[n] = load_a_tile_u16(a_row_u16[n] + a_col_u16);
+    }
+    a_col_u16 += (K_PER_ITER * BLOCK_SIZE / QUANT_K) * IQ3S_U16;
+#else
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
         const uint a_block_idx = (ibi + col)/QUANT_K_Q8_1 + a_offset;
         ibi += p.ncols;
         a_tiles[n] = load_a_tile(a_block_idx, b_qs_idx);
     }
+#endif
 #endif
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -123,6 +138,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
+#if defined(DATA_A_IQ3_S)
+    // col % QUANT_K stays the same: the stride (K_PER_ITER * BLOCK_SIZE) is a whole number of blocks
+    iq3s_offsets((col % QUANT_K) / 32, b_qs_idx);
+    a_col_u16 = (col / QUANT_K) * IQ3S_U16;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        a_row_u16[n] = (((first_row + n) * p.ncols) / QUANT_K + a_offset / (QUANT_K / QUANT_K_Q8_1)) * IQ3S_U16;
+    }
+#endif
     while (num_iters >= 4) {
         // Manually partially unroll the loop
         [[unroll]] for (uint k = 0; k < 4; ++k) {
