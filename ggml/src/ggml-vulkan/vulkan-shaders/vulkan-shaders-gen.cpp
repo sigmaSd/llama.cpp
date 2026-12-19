@@ -89,7 +89,7 @@ bool is_k_quant(const std::string& type_name) {
 
 bool has_mmvq_shader(const std::string& type_name) {
     return is_legacy_quant(type_name) || is_k_quant(type_name) || type_name == "mxfp4" ||
-           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq4_xs" || type_name == "iq3_s";
+           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq4_xs" || type_name == "iq3_s" || type_name == "iq3_xxs";
 }
 
 bool is_iq_quant(const std::string& type_name) {

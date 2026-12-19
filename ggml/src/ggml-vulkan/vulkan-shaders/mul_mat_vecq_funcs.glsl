@@ -589,10 +589,10 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 // the same on every iteration (the column stride is a whole number of blocks), so the offsets below are set once
 // (iq3s_offsets) and a tile load is a row's block base plus constants: no per-row multiply by the 110-byte block.
 // In 16-bit words a block is d (1), qs (32), qh (4), signs (16), scales (2): 55.
-#define IQ3S_U16 55u
+#define A_U16_BLOCK 55u
 uint iq3s_off_qs, iq3s_off_qh, iq3s_qh_shift, iq3s_off_signs, iq3s_off_sc, iq3s_sc_shift;
 
-void iq3s_offsets(const uint ib32, const uint iqs) {
+void a_u16_offsets(const uint ib32, const uint iqs) {
     iq3s_off_qs    = 1u + ib32 * 4u + 2u * iqs;
     iq3s_off_qh    = 33u + ib32 / 2u;
     iq3s_qh_shift  = (ib32 & 1u) * 8u + 4u * iqs;
@@ -618,6 +618,77 @@ a_tile load_a_tile_u16(const uint base) {
     const uint scale = (uint(data_a_u16[base + iq3s_off_sc]) >> iq3s_sc_shift) & 0xF;
     t.d = unpackHalf2x16(uint(data_a_u16[base])).x * float(1 + 2 * scale);
     return t;
+}
+#endif
+
+#if defined(DATA_A_IQ3_XXS)
+// Half of a 32-value sub-block (iqs 0 or 1), as IQ3_S's: 4 grid entries of 4 magnitudes made signed int8 once for
+// every column. A block is d, 64 grid indices, then a uint32 per sub-block: four 7-bit sign groups (the 8th sign is
+// their parity) and a 4-bit scale. Read from a flat 16-bit view: d (1), qs (32), the uint32s (16): 49 words.
+struct a_tile {
+    int32_t qs[4];
+    float d;
+};
+
+// the 4 sign bits in s4 negate the matching bytes of g; the magnitudes are never 0, so no byte carries
+int32_t iq3s_signed(const uint g, const uint s4) {
+    const uint x = (s4 * 0x00204081u) & 0x01010101u;   // a 1 in each byte to negate
+    return int32_t((g ^ ((x << 8u) - x)) + x);           // x * 0xFF without a full 32-bit multiply
+}
+
+// non-hoisted path: the same tile from the block struct
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+    const uint aux = uint(data_a_packed16[ib].qs[32 + ib32 * 2]) | (uint(data_a_packed16[ib].qs[33 + ib32 * 2]) << 16);
+    const uint s14 = aux >> (14u * iqs);
+
+    a_tile t;
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+        const uint qs = uint(data_a_packed16[ib].qs[ib32 * 4 + 2 * iqs + l]);
+        const uint s7 = (s14 >> (7 * l)) & 0x7F;
+        const uint s8 = s7 | ((bitCount(s7) & 1) << 7);
+        t.qs[2 * l    ] = iq3s_signed(iq3xxs_grid[qs & 0xFF],  s8       & 0xF);
+        t.qs[2 * l + 1] = iq3s_signed(iq3xxs_grid[qs >> 8  ], (s8 >> 4) & 0xF);
+    }
+
+    t.d = float(data_a_packed16[ib].d) * (0.5f + float(aux >> 28)) * 0.5f;
+    return t;
+}
+
+#define A_U16_BLOCK 49u
+uint iq3xxs_off_qs, iq3xxs_off_aux;
+uint iq3xxs_sign_shift;
+
+void a_u16_offsets(const uint ib32, const uint iqs) {
+    iq3xxs_off_qs     = 1u + ib32 * 4u + 2u * iqs;
+    iq3xxs_off_aux    = 33u + ib32 * 2u;
+    iq3xxs_sign_shift = 14u * iqs;   // sign groups 2*iqs and 2*iqs+1, 7 bits each
+}
+
+a_tile load_a_tile_u16(const uint base) {
+    const uint aux = uint(data_a_u16[base + iq3xxs_off_aux]) | (uint(data_a_u16[base + iq3xxs_off_aux + 1]) << 16);
+    const uint s14 = aux >> iq3xxs_sign_shift;
+
+    a_tile t;
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+        const uint qs = uint(data_a_u16[base + iq3xxs_off_qs + l]);
+        const uint s7 = (s14 >> (7 * l)) & 0x7F;
+        const uint s8 = s7 | ((bitCount(s7) & 1) << 7);
+        t.qs[2 * l    ] = iq3s_signed(iq3xxs_grid[qs & 0xFF],  s8       & 0xF);
+        t.qs[2 * l + 1] = iq3s_signed(iq3xxs_grid[qs >> 8  ], (s8 >> 4) & 0xF);
+    }
+
+    t.d = unpackHalf2x16(uint(data_a_u16[base])).x * (0.5f + float(aux >> 28)) * 0.5f;
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        q_sum += dotPacked4x8EXT(t.qs[k], cache_b_qs[k]);
+    }
+    return FLOAT_TYPE(float(cache_b_ds.x) * t.d * float(q_sum));
 }
 #endif
 
