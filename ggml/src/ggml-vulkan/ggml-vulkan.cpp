@@ -4192,6 +4192,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     {GGML_TYPE_IQ1_S, arr_dmmv_iq1_s_q8_1[reduc], rm_iq_int(i)},
                     {GGML_TYPE_IQ1_M, arr_dmmv_iq1_m_q8_1[reduc], rm_iq_int(i)},
                     {GGML_TYPE_IQ4_XS, arr_dmmv_iq4_xs_q8_1[reduc], rm_stdq_int},
+                    {GGML_TYPE_IQ3_S, arr_dmmv_iq3_s_q8_1[reduc], is_rdna3_or_4 ? 4u : rm_stdq_int},
                 };
 
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
@@ -7387,6 +7388,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
             case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ3_S:
                 break;
             default:
                 return nullptr;
@@ -8943,6 +8945,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     // MMVQ is generally good for batches
     if (n > 1) {
         return true;
+    }
+
+    // IQ3_S: the dequant shader reads one token at full speed, MMVQ is only a win for batches
+    if (src0_type == GGML_TYPE_IQ3_S) {
+        return false;
     }
 
     // Quantization overhead is not worth it for small k

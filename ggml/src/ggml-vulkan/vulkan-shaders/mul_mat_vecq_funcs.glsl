@@ -541,6 +541,51 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
+#if defined(DATA_A_IQ3_S)
+// Half of a 32-value sub-block (iqs 0 or 1): 4 grid entries of 4 magnitudes (1..15, one per byte), made
+// signed int8 here once and reused for every column. 2-byte loads: the block is 110 bytes.
+struct a_tile {
+    int32_t qs[4];
+    float d;
+};
+
+// the 4 sign bits in s4 negate the matching bytes of g; the magnitudes are never 0, so no byte carries
+int32_t iq3s_signed(const uint g, const uint s4) {
+    const uint m = ((s4 * 0x00204081u) & 0x01010101u) * 0xFFu;
+    return int32_t((g ^ m) + (m & 0x01010101u));
+}
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+
+    const uint qh = (uint(data_a_packed16[ib].qh[ib32 / 2]) >> ((ib32 & 1) * 8 + 4 * iqs)) & 0xF;
+    const uint signs = uint(data_a_packed16[ib].signs[ib32 * 2 + iqs]);
+
+    a_tile t;
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+        const uint qs = uint(data_a_packed16[ib].qs[ib32 * 4 + 2 * iqs + l]);
+        const uint sg = signs >> (8 * l);
+        const uint g0 = iq3s_grid[( qs       & 0xFF) | (((qh >> (2 * l    )) & 1) << 8)];
+        const uint g1 = iq3s_grid[((qs >> 8) & 0xFF) | (((qh >> (2 * l + 1)) & 1) << 8)];
+        t.qs[2 * l    ] = iq3s_signed(g0,  sg       & 0xF);
+        t.qs[2 * l + 1] = iq3s_signed(g1, (sg >> 4) & 0xF);
+    }
+
+    const uint scale = (uint(data_a_packed16[ib].scales[ib32 / 4]) >> ((ib32 & 3) * 4)) & 0xF;
+    t.d = float(data_a_packed16[ib].d) * float(1 + 2 * scale);
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        q_sum += dotPacked4x8EXT(t.qs[k], cache_b_qs[k]);
+    }
+    return FLOAT_TYPE(float(cache_b_ds.x) * t.d * float(q_sum));
+}
+#endif
+
 #if defined(DATA_A_IQ1_S)
 void repack8(uint ib, uint iqs, out i32vec4 out0, out i32vec4 out1) {
     const uint ib32 = iqs / 32;
