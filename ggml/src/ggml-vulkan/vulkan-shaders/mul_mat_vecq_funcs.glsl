@@ -551,8 +551,8 @@ struct a_tile {
 
 // the 4 sign bits in s4 negate the matching bytes of g; the magnitudes are never 0, so no byte carries
 int32_t iq3s_signed(const uint g, const uint s4) {
-    const uint m = ((s4 * 0x00204081u) & 0x01010101u) * 0xFFu;
-    return int32_t((g ^ m) + (m & 0x01010101u));
+    const uint x = (s4 * 0x00204081u) & 0x01010101u;   // a 1 in each byte to negate
+    return int32_t((g ^ ((x << 8u) - x)) + x);           // x * 0xFF without a full 32-bit multiply
 }
 
 a_tile load_a_tile(const uint ib_a, const uint iqs) {
@@ -583,6 +583,41 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
         q_sum += dotPacked4x8EXT(t.qs[k], cache_b_qs[k]);
     }
     return FLOAT_TYPE(float(cache_b_ds.x) * t.d * float(q_sum));
+}
+
+// The same tile from a flat 16-bit view of the weights. A thread's place inside a block (its sub-block and half) is
+// the same on every iteration (the column stride is a whole number of blocks), so the offsets below are set once
+// (iq3s_offsets) and a tile load is a row's block base plus constants: no per-row multiply by the 110-byte block.
+// In 16-bit words a block is d (1), qs (32), qh (4), signs (16), scales (2): 55.
+#define IQ3S_U16 55u
+uint iq3s_off_qs, iq3s_off_qh, iq3s_qh_shift, iq3s_off_signs, iq3s_off_sc, iq3s_sc_shift;
+
+void iq3s_offsets(const uint ib32, const uint iqs) {
+    iq3s_off_qs    = 1u + ib32 * 4u + 2u * iqs;
+    iq3s_off_qh    = 33u + ib32 / 2u;
+    iq3s_qh_shift  = (ib32 & 1u) * 8u + 4u * iqs;
+    iq3s_off_signs = 37u + ib32 * 2u + iqs;
+    iq3s_off_sc    = 53u + ib32 / 4u;
+    iq3s_sc_shift  = (ib32 & 3u) * 4u;
+}
+
+a_tile load_a_tile_u16(const uint base) {
+    const uint qh    = (uint(data_a_u16[base + iq3s_off_qh]) >> iq3s_qh_shift) & 0xF;
+    const uint signs = uint(data_a_u16[base + iq3s_off_signs]);
+
+    a_tile t;
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+        const uint qs = uint(data_a_u16[base + iq3s_off_qs + l]);
+        const uint sg = signs >> (8 * l);
+        const uint g0 = iq3s_grid[( qs       & 0xFF) | (((qh >> (2 * l    )) & 1) << 8)];
+        const uint g1 = iq3s_grid[((qs >> 8) & 0xFF) | (((qh >> (2 * l + 1)) & 1) << 8)];
+        t.qs[2 * l    ] = iq3s_signed(g0,  sg       & 0xF);
+        t.qs[2 * l + 1] = iq3s_signed(g1, (sg >> 4) & 0xF);
+    }
+
+    const uint scale = (uint(data_a_u16[base + iq3s_off_sc]) >> iq3s_sc_shift) & 0xF;
+    t.d = unpackHalf2x16(uint(data_a_u16[base])).x * float(1 + 2 * scale);
+    return t;
 }
 #endif
 
