@@ -12,7 +12,7 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-#if defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
+#if defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
 #define K_PER_ITER 16
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 #define K_PER_ITER 8
@@ -36,7 +36,7 @@ uint a_offset, b_offset, d_offset;
 
 // Types whose tiles load from a flat view of the weights (16- or 32-bit words), at a row base plus offsets that are
 // the same on every iteration: no multiply by the block size per row in the loop.
-#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS)
+#if defined(DATA_A_IQ3_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
 #define A_FLAT
 layout (binding = 0) readonly buffer A_FLAT_BUF {uint16_t data_a_flat[];};
 #elif defined(DATA_A_Q4_K)

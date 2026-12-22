@@ -729,6 +729,126 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
+#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+// Half of a 32-value sub-block (iqs 0 or 1), as IQ3's: 2 grid entries of 8 magnitudes (8, 25 or 43, one per byte) made
+// signed int8 once for every column, read from a flat 16-bit view at a row base plus constant offsets. The non-flat
+// path (eight-lane subgroups) sets the offsets for its block and reads the same view.
+struct a_tile {
+    int32_t qs[4];
+    float d;
+};
+
+// the 4 sign bits in s4 negate the matching bytes of g; the magnitudes are never 0, so no byte carries
+int32_t iq2_signed(const uint g, const uint s4) {
+    const uint x = (s4 * 0x00204081u) & 0x01010101u;   // a 1 in each byte to negate
+    return int32_t((g ^ ((x << 8u) - x)) + x);           // x * 0xFF without a full 32-bit multiply
+}
+
+// 8 signs from 7: the 8th is their parity
+uint iq2_signs8(const uint s7) {
+    return s7 | ((bitCount(s7) & 1u) << 7u);
+}
+
+void iq2_put(inout a_tile t, const uint l, const uvec2 g, const uint s8) {
+    t.qs[2 * l    ] = iq2_signed(g.x,  s8       & 0xFu);
+    t.qs[2 * l + 1] = iq2_signed(g.y, (s8 >> 4u) & 0xFu);
+}
+#endif
+
+#if defined(DATA_A_IQ2_XXS)
+// A block is d, then per sub-block four 8-bit grid indices and a uint32 of four 7-bit sign groups and a 4-bit scale:
+// d (1), 8 sub-blocks of 4 words: 33 words.
+#define A_FLAT_BLOCK 33u
+uint iq2_off_qs, iq2_off_aux, iq2_sign_shift;
+
+void a_flat_offsets(const uint ib32, const uint iqs) {
+    iq2_off_qs     = 1u + ib32 * 4u + iqs;   // grid indices 2*iqs and 2*iqs+1
+    iq2_off_aux    = 1u + ib32 * 4u + 2u;
+    iq2_sign_shift = 14u * iqs;              // sign groups 2*iqs and 2*iqs+1
+}
+
+a_tile load_a_tile_flat(const uint base) {
+    const uint aux = uint(data_a_flat[base + iq2_off_aux]) | (uint(data_a_flat[base + iq2_off_aux + 1]) << 16);
+    const uint qs = uint(data_a_flat[base + iq2_off_qs]);
+    const uint s14 = aux >> iq2_sign_shift;
+
+    a_tile t;
+    iq2_put(t, 0, iq2xxs_grid[qs & 0xFFu], iq2_signs8( s14        & 0x7Fu));
+    iq2_put(t, 1, iq2xxs_grid[qs >> 8u  ], iq2_signs8((s14 >> 7u) & 0x7Fu));
+    t.d = unpackHalf2x16(uint(data_a_flat[base])).x * (0.5f + float(aux >> 28)) * 0.25f;
+    return t;
+}
+#endif
+
+#if defined(DATA_A_IQ2_XS)
+// A block is d, a 16-bit entry per 8 values (a 9-bit grid index, 7 signs) and a byte of two 4-bit scales per
+// sub-block: d (1), qs (32), scales (4): 37 words.
+#define A_FLAT_BLOCK 37u
+uint iq2_off_qs, iq2_off_sc, iq2_sc_shift;
+
+void a_flat_offsets(const uint ib32, const uint iqs) {
+    iq2_off_qs   = 1u + ib32 * 4u + 2u * iqs;
+    iq2_off_sc   = 33u + ib32 / 2u;
+    iq2_sc_shift = (ib32 & 1u) * 8u + 4u * iqs;
+}
+
+a_tile load_a_tile_flat(const uint base) {
+    a_tile t;
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+        const uint q = uint(data_a_flat[base + iq2_off_qs + l]);
+        iq2_put(t, l, iq2xs_grid[q & 511u], iq2_signs8(q >> 9u));
+    }
+    const uint scale = (uint(data_a_flat[base + iq2_off_sc]) >> iq2_sc_shift) & 0xFu;
+    t.d = unpackHalf2x16(uint(data_a_flat[base])).x * (0.5f + float(scale)) * 0.25f;
+    return t;
+}
+#endif
+
+#if defined(DATA_A_IQ2_S)
+// A block is d, 32 bytes of grid indices' low 8 bits, 32 bytes of signs, a byte of their high bits per sub-block and
+// a byte of two 4-bit scales per sub-block: d (1), qs (16), signs (16), qh (4), scales (4): 41 words.
+#define A_FLAT_BLOCK 41u
+uint iq2_off_qs, iq2_off_signs, iq2_off_qh, iq2_qh_shift, iq2_off_sc, iq2_sc_shift;
+
+void a_flat_offsets(const uint ib32, const uint iqs) {
+    iq2_off_qs    = 1u + ib32 * 2u + iqs;    // grid indices 2*iqs and 2*iqs+1
+    iq2_off_signs = 17u + ib32 * 2u + iqs;
+    iq2_off_qh    = 33u + ib32 / 2u;
+    iq2_qh_shift  = (ib32 & 1u) * 8u + 4u * iqs;
+    iq2_off_sc    = 37u + ib32 / 2u;
+    iq2_sc_shift  = (ib32 & 1u) * 8u + 4u * iqs;
+}
+
+a_tile load_a_tile_flat(const uint base) {
+    const uint qs = uint(data_a_flat[base + iq2_off_qs]);
+    const uint signs = uint(data_a_flat[base + iq2_off_signs]);
+    const uint qh = uint(data_a_flat[base + iq2_off_qh]) >> iq2_qh_shift;
+
+    a_tile t;
+    iq2_put(t, 0, iq2s_grid[(qs & 0xFFu) | ((qh & 3u) << 8u)],        signs & 0xFFu);
+    iq2_put(t, 1, iq2s_grid[(qs >> 8u)   | (((qh >> 2u) & 3u) << 8u)], signs >> 8u);
+    const uint scale = (uint(data_a_flat[base + iq2_off_sc]) >> iq2_sc_shift) & 0xFu;
+    t.d = unpackHalf2x16(uint(data_a_flat[base])).x * (0.5f + float(scale)) * 0.25f;
+    return t;
+}
+#endif
+
+#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+// non-flat path: the tile of q8_1 block ib_a (a 32-value sub-block of a 256-value block)
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    a_flat_offsets(ib_a % 8u, iqs);
+    return load_a_tile_flat((ib_a / 8u) * A_FLAT_BLOCK);
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        q_sum += dotPacked4x8EXT(t.qs[k], cache_b_qs[k]);
+    }
+    return FLOAT_TYPE(float(cache_b_ds.x) * t.d * float(q_sum));
+}
+#endif
+
 #if defined(DATA_A_IQ1_S)
 void repack8(uint ib, uint iqs, out i32vec4 out0, out i32vec4 out1) {
     const uint ib32 = iqs / 32;
