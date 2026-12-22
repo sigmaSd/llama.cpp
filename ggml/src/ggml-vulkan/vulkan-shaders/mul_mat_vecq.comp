@@ -157,7 +157,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     a_flat_offsets((col % QUANT_K) / 32, b_qs_idx);
     a_col_flat = (col / QUANT_K) * A_FLAT_BLOCK;
     [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-        a_row_flat[n] = (((first_row + n) * p.ncols) / QUANT_K + a_offset / (QUANT_K / QUANT_K_Q8_1)) * A_FLAT_BLOCK;
+        a_row_flat[n] = ((first_row + n) * (p.ncols / QUANT_K) + a_offset / (QUANT_K / QUANT_K_Q8_1)) * A_FLAT_BLOCK;
     }
 #endif
     while (num_iters >= 4) {
