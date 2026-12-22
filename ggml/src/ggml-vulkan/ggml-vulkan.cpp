@@ -4010,7 +4010,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             if (device->integer_dot_product) {
                 const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
-                const uint32_t wg_size_subgroup_int = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size_int : (subgroup_size_int * 4);
 
                 const struct {
                     ggml_type type;
@@ -4047,8 +4046,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
                     const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
 
+                    // Q4_K at 5 columns or more is faster in wave32 on RDNA3 (Muse Glimmer 30B Q3_K_XL at 5 tokens: +1%), IQ3 and Q5_K are not.
+                    const bool wave32 = shader.type == GGML_TYPE_Q4_K && i >= 4 && use_subgroups && device->vendor_id == VK_VENDOR_ID_AMD &&
+                        device->architecture == AMD_RDNA3 && device->subgroup_size_control && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+                    const uint32_t sg = wave32 ? 32 : subgroup_size_int;
+                    const uint32_t wg = w == DMMV_WG_SIZE_SUBGROUP ? sg : sg * 4;
+
                     create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_q8_1[w][shader.type][i], shader.variants, mul_mat_vec_num_bindings,
-                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1}, true, use_subgroups, subgroup_size_int);
+                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg, rows, i+1}, true, use_subgroups, sg);
                 }
             }
         }
