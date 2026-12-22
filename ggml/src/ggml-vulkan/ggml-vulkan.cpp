@@ -18877,16 +18877,33 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
 static uint64_t ggml_vk_graph_key(const ggml_cgraph * cgraph) {
     uint64_t h0 = 0x9e3779b97f4a7c15ull ^ (uint64_t) cgraph->n_nodes, h1 = 0xc2b2ae3d27d4eb4full;
     const auto mix = [](uint64_t & h, uint64_t v) { h = (h ^ v) * 0x100000001b3ull; h ^= h >> 29; };
+    const auto mix_layout = [&](const ggml_tensor * t) {
+        mix(h0, (uintptr_t) t->buffer ^ (uint64_t) t->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            mix(h1, (uint64_t) t->ne[d]);
+            mix(h0, (uint64_t) t->nb[d]);
+        }
+    };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * n = cgraph->nodes[i];
         mix(h0, (uintptr_t) n);
         mix(h1, (uintptr_t) n->data);
         mix(h0, (uint64_t) n->op | ((uint64_t) n->flags << 32));
-        mix(h1, (uint64_t) n->ne[0] ^ ((uint64_t) n->ne[1] << 20) ^ ((uint64_t) n->ne[2] << 40) ^ ((uint64_t) n->ne[3] << 52));
-        mix(h0, (uintptr_t) n->src[0]);
-        mix(h1, (uintptr_t) n->src[1]);
-        mix(h0, (uintptr_t) n->src[2] ^ ((uint64_t) (uint32_t) n->op_params[0] << 32));
-        mix(h1, (uint64_t) n->view_offs ^ ((uint64_t) n->nb[1] << 32));
+        mix_layout(n);
+        mix(h0, (uintptr_t) n->view_src);
+        mix(h1, (uint64_t) n->view_offs);
+        for (size_t p = 0; p < GGML_MAX_OP_PARAMS / sizeof(int32_t); p += 2) {
+            mix(h0, (uint64_t) (uint32_t) n->op_params[p] | ((uint64_t) (uint32_t) n->op_params[p + 1] << 32));
+        }
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor * src = n->src[k];
+            mix(h1, (uintptr_t) src);
+            // a source that isn't a node has no entry of its own
+            if (src && src->op == GGML_OP_NONE) {
+                mix(h0, (uintptr_t) src->data);
+                mix_layout(src);
+            }
+        }
     }
     return h0 ^ (h1 * 0x9e3779b97f4a7c15ull);
 }
@@ -18925,9 +18942,14 @@ static void ggml_vk_find_gdn_prologue(ggml_backend_vk_context * ctx, const ggml_
     // the nodes (by index) that read each tensor, views followed to their source
     std::unordered_map<const ggml_tensor *, std::vector<int>> readers;
     std::unordered_map<const ggml_tensor *, int> index;
+    // graph outputs (or with a view that is one): read after the graph, so they must be stored
+    std::unordered_set<const ggml_tensor *> outputs;
     for (int j = 0; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         index[n] = j;
+        if (n->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            outputs.insert(root(n));
+        }
         if (is_view_op(n->op)) {
             continue;
         }
@@ -18982,12 +19004,12 @@ static void ggml_vk_find_gdn_prologue(ggml_backend_vk_context * ctx, const ggml_
         // g = MUL(SOFTPLUS(ADD(alpha, dt)), a), seen through a reshape
         ggml_tensor * g_mul = const_cast<ggml_tensor *>(root(gdn->src[3]));
         if (g_mul->op != GGML_OP_MUL || !ggml_is_contiguous(g_mul) || !is_unary(g_mul->src[0], GGML_UNARY_OP_SOFTPLUS) ||
-            ggml_nelements(g_mul->src[1]) != H || !f32(g_mul->src[1]) || !ggml_is_contiguous(g_mul->src[1])) {
+            g_mul->src[1]->ne[0] != H || ggml_nelements(g_mul->src[1]) != H || !f32(g_mul->src[1]) || !ggml_is_contiguous(g_mul->src[1])) {
             continue;
         }
         ggml_tensor * sp  = g_mul->src[0];
         ggml_tensor * add = sp->src[0];
-        if (add->op != GGML_OP_ADD || !f32(add->src[0]) || ggml_nelements(add->src[1]) != H || !f32(add->src[1]) ||
+        if (add->op != GGML_OP_ADD || !f32(add->src[0]) || add->src[1]->ne[0] != H || ggml_nelements(add->src[1]) != H || !f32(add->src[1]) ||
             !ggml_is_contiguous(add->src[1]) || add->src[0]->ne[0] != H || add->src[0]->nb[0] != sizeof(float)) {
             continue;
         }
@@ -19008,6 +19030,9 @@ static void ggml_vk_find_gdn_prologue(ggml_backend_vk_context * ctx, const ggml_
         // the norms, the add and the softplus feed only the next op; the scale of q only this op
         if (!only_reader(ops[0], index[ops[1]]) || !only_reader(ops[2], index[ops[3]]) || !only_reader(ops[1], i) ||
             !only_reader(add, index[sp]) || !only_reader(sp, index[g_mul])) {
+            continue;
+        }
+        if (outputs.count(b_sig) || std::any_of(std::begin(ops), std::end(ops), [&](const ggml_tensor * t) { return outputs.count(t) != 0; })) {
             continue;
         }
         // k, g and beta may have later readers too: then the shader stores them, straight into the cache row when
@@ -19118,6 +19143,15 @@ static void ggml_vk_find_gdn_prologue(ggml_backend_vk_context * ctx, const ggml_
                 e_z = z;
             }
         }
+        // the scan reads w and z itself, so they must be made before it, and nothing else may want the skipped ops' results
+        const auto made_before = [&](const ggml_tensor * t) {
+            auto it = index.find(root(t));
+            return it == index.end() || it->second < i;
+        };
+        if (e_y && (!made_before(e_w) || !made_before(e_z) || outputs.count(gdn) || outputs.count(e_nrm) || outputs.count(e_mw) ||
+                    outputs.count(e_sg))) {
+            e_y = nullptr;
+        }
         if (e_y && (e_w->buffer != add->src[1]->buffer)) {
             e_y = nullptr;
         }
@@ -19205,7 +19239,7 @@ static void ggml_vk_find_gdn_prologue(ggml_backend_vk_context * ctx, const ggml_
             // up to the last of them touches that output, and all of them read y through a view or itself
             const ggml_tensor * attn = e_nrm->src[0];
             auto rit = readers.find(e_y);
-            bool ok = rit != readers.end() && !rit->second.empty() && attn->buffer == e_y->buffer;
+            bool ok = rit != readers.end() && !rit->second.empty() && attn->buffer == e_y->buffer && !outputs.count(e_y);
             int last_reader = i;
             for (size_t r = 0; ok && r < rit->second.size(); ++r) {
                 const int j = rit->second[r];
@@ -19350,9 +19384,14 @@ static void ggml_vk_find_gdn_state_inplace(ggml_backend_vk_context * ctx, const 
         }
         // nothing but that CPY may read the state output
         bool other_reader = false;
-        for (int j = i + 1; j < cgraph->n_nodes && !other_reader; ++j) {
+        for (int j = i; j < cgraph->n_nodes && !other_reader; ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
-            if (j == cpy_idx || is_view_op(n->op)) {
+            // nor may it be a graph output, by itself or through a view
+            if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) && (n == gdn || n->view_src == gdn)) {
+                const size_t b0 = n == gdn ? 0 : n->view_offs;
+                other_reader = b0 < state_offs + state_bytes && state_offs < b0 + ggml_nbytes(n);
+            }
+            if (j == i || j == cpy_idx || is_view_op(n->op)) {
                 continue;
             }
             for (int k = 0; k < GGML_MAX_SRC; ++k) {

@@ -2414,16 +2414,27 @@ struct test_gdn_prologue_fusion : public test_case {
     const int64_t n_seqs;
     const int     readers;
     const bool    norm; // the gated output norm after it: RMS_NORM, MUL by a weight, MUL by SIGMOID(z)
+    // graphs that look alike and must not be fused (or not in full):
+    // 1: dt and a are per token, not per head (n_seq_tokens == head_v), 2: q, k and the gate are graph outputs,
+    // 3: z is made after the delta-net op (norm)
+    const int     alike;
 
     std::vector<ggml_tensor *> outs;
 
     std::string vars() override {
-        return VARS_TO_STR6(head_k, head_v, n_seq_tokens, n_seqs, readers, norm);
+        std::string s = VARS_TO_STR6(head_k, head_v, n_seq_tokens, n_seqs, readers, norm);
+        if (alike) {
+            s += "," + VAR_TO_STR(alike);
+        }
+        return s;
     }
 
     test_gdn_prologue_fusion(int64_t head_k = 4, int64_t head_v = 8, int64_t n_seq_tokens = 1, int64_t n_seqs = 1, int readers = 0,
-            bool norm = false)
-        : head_k(head_k), head_v(head_v), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), readers(readers), norm(norm) {}
+            bool norm = false, int alike = 0)
+        : head_k(head_k), head_v(head_v), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), readers(readers), norm(norm), alike(alike) {
+        GGML_ASSERT(alike != 1 || n_seq_tokens == head_v);
+        GGML_ASSERT(alike != 3 || norm);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t S = 128;
@@ -2441,8 +2452,8 @@ struct test_gdn_prologue_fusion : public test_case {
         ggml_set_name(ba, "ba");
         ggml_tensor * b_raw = ggml_view_4d(ctx, ba, 1, head_v, T, n_seqs, f, ba->nb[1], ba->nb[1]*T, 0);
         ggml_tensor * alpha = ggml_view_3d(ctx, ba, head_v, T, n_seqs, ba->nb[1], ba->nb[1]*T, head_v*f);
-        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_v);
-        ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_v);
+        ggml_tensor * dt = alike == 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_v);
+        ggml_tensor * a  = alike == 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, T) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_v);
         ggml_set_name(dt, "dt");
         ggml_set_name(a,  "a");
 
@@ -2465,6 +2476,9 @@ struct test_gdn_prologue_fusion : public test_case {
             ggml_tensor * w  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
             ggml_set_name(zt, "zt");
             ggml_set_name(w, "w");
+            if (alike == 3) {
+                zt = ggml_scale(ctx, zt, 2.0f);
+            }
             ggml_tensor * z = ggml_view_4d(ctx, zt, S, head_v, T, n_seqs, S*f, zt->nb[1], zt->nb[1]*T, 64*f);
             out = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), w), ggml_sigmoid(ctx, z));
             ggml_set_name(out, "y");
@@ -2508,6 +2522,9 @@ struct test_gdn_prologue_fusion : public test_case {
             store(k, ck, 0);
             store(g, cgb, 0);
             store(beta, cgb, n_pend);
+        }
+        if (alike == 2) {
+            outs.insert(outs.end(), { q, k, g->view_src });
         }
         for (ggml_tensor * t : outs) {
             ggml_set_output(t);
@@ -2553,9 +2570,11 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     const bool    kda;
     const int64_t n_slots; // >0: use GET_ROWS(state_cache, s_copy) with non-zero slot index
     const bool    inplace; // the cpy stores the new state over the input state (a recurrent cache slot at decode)
+    const bool    output;  // the delta-net op's own output, state included, is a graph output too
 
     ggml_tensor * cpy_node      = nullptr;
     ggml_tensor * attn_out_node = nullptr;
+    ggml_tensor * gdn_node      = nullptr;
 
     std::string vars() override {
         std::string s = VARS_TO_STR5(type, head_count, head_size, n_seq_tokens, n_seqs);
@@ -2567,6 +2586,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
         }
         if (inplace) {
             s += "," + VAR_TO_STR(inplace);
+        }
+        if (output) {
+            s += "," + VAR_TO_STR(output);
         }
         return s;
     }
@@ -2580,9 +2602,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
     test_gated_delta_net_cache_fusion(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 2, int64_t n_seqs = 1,
-            bool kda = false, int64_t n_slots = 0, bool inplace = false)
+            bool kda = false, int64_t n_slots = 0, bool inplace = false, bool output = false)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          kda(kda), n_slots(n_slots), inplace(inplace) {
+          kda(kda), n_slots(n_slots), inplace(inplace), output(output) {
         GGML_ASSERT(!inplace || n_slots == 0);
     }
 
@@ -2624,6 +2646,10 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 
         ggml_tensor * gdn_out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
         ggml_set_name(gdn_out, "gdn_out");
+        gdn_node = gdn_out;
+        if (output) {
+            ggml_set_output(gdn_out);
+        }
 
         // attn scores view (first part of the gdn output)
         ggml_tensor * attn = ggml_view_4d(ctx, gdn_out,
@@ -2669,7 +2695,9 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 
     bool run_whole_graph() override { return true; }
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { cpy_node, attn_out_node }; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return output ? std::vector<ggml_tensor *>{ gdn_node, cpy_node, attn_out_node } : std::vector<ggml_tensor *>{ cpy_node, attn_out_node };
+    }
 
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5259,6 +5287,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_gdn_prologue_fusion(16, 32, n_tokens, 1, 2, true));
     }
     test_cases.emplace_back(new test_gdn_prologue_fusion(4, 8, 3, 2, 0, true));
+    test_cases.emplace_back(new test_gdn_prologue_fusion(4, 8, 8, 1, 0, false, 1));
+    test_cases.emplace_back(new test_gdn_prologue_fusion(4, 8, 2, 1, 0, false, 2));
+    test_cases.emplace_back(new test_gdn_prologue_fusion(16, 32, 4, 1, 0, true, 3));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 32,   4, 2));
@@ -5271,6 +5302,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32, n_tokens, 1, false, 0, true));
     }
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 128, 1, 2, false, 0, true));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 128, 2, 1, false, 0, true, true));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 32, 128, 3, 1, false, 0, true)); // Qwen4-35B-A3B
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64, 2, 1, true, 0, true));
 }
