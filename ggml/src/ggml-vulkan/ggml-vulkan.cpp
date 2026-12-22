@@ -10716,6 +10716,20 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
     if (std::any_of(begin, end, [](const ggml_tensor * node) { return node->type != GGML_TYPE_F32; })) {
         return false;
     }
+    // RDNA3 reads the IQ2 and IQ3 experts faster with the regular mat-vecs than with the fused kernels
+    // (Qwen4-35B-A3B at IQ3_XXS, RX 7600 XT: 4 tokens +9%, 1 token +4%).
+    if (ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->architecture == AMD_RDNA3) {
+        switch (mm->src[0]->type) {
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+                return false;
+            default:
+                break;
+        }
+    }
     // The dispatch writes the last node as one contiguous output with an aligned offset. (An in-place ADD of the expert
     // views would make it a strided view.)
     if (!ggml_vk_moe_vec_supported(ctx, mm) ||
