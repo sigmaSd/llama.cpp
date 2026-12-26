@@ -2458,6 +2458,12 @@ static uint32_t ggml_vk_mmid_rows_max_rpe(ggml_type type) {
         case GGML_TYPE_Q4_K: return 128;
         case GGML_TYPE_Q5_K: return 64;
         case GGML_TYPE_Q6_K: return 32;
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_XXS:
+            return 64;
         default:             return 0;
     }
 }
@@ -5022,6 +5028,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q4_K], "mul_mat_id_rows_q4_k_q8_1", mul_mat_id_rows_q4_k_q8_1_len, mul_mat_id_rows_q4_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q5_K], "mul_mat_id_rows_q5_k_q8_1", mul_mat_id_rows_q5_k_q8_1_len, mul_mat_id_rows_q5_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q6_K], "mul_mat_id_rows_q6_k_q8_1", mul_mat_id_rows_q6_k_q8_1_len, mul_mat_id_rows_q6_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ3_S], "mul_mat_id_rows_iq3_s_q8_1", mul_mat_id_rows_iq3_s_q8_1_len, mul_mat_id_rows_iq3_s_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ3_XXS], "mul_mat_id_rows_iq3_xxs_q8_1", mul_mat_id_rows_iq3_xxs_q8_1_len, mul_mat_id_rows_iq3_xxs_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ2_S], "mul_mat_id_rows_iq2_s_q8_1", mul_mat_id_rows_iq2_s_q8_1_len, mul_mat_id_rows_iq2_s_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ2_XS], "mul_mat_id_rows_iq2_xs_q8_1", mul_mat_id_rows_iq2_xs_q8_1_len, mul_mat_id_rows_iq2_xs_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_IQ2_XXS], "mul_mat_id_rows_iq2_xxs_q8_1", mul_mat_id_rows_iq2_xxs_q8_1_len, mul_mat_id_rows_iq2_xxs_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
     }
 
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
@@ -10265,6 +10276,29 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     }
 }
 
+// The row-per-lane MUL_MAT_ID kernel (mul_mat_id_rows.comp) for this node, or null when the tiled matmul should run.
+// It writes f32 only and has no weight or input scale.
+static vk_pipeline ggml_vk_get_mmid_rows_pipeline(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+
+    vk_pipeline pipeline = device->pipeline_mmid_rows[src0->type];
+    if (!pipeline || dst->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+        ggml_get_src_scale(dst, 0) || ggml_get_src_scale(dst, 1) ||
+        !ggml_vk_dim01_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_vk_src1_prec_allows_q8(dst)) {
+        return nullptr;
+    }
+    const uint64_t n_ids = ids->ne[0] * ids->ne[1];
+    const bool fits = src1->ne[0] % 256 == 0 &&
+                      ggml_nbytes(src0) <= device->properties.limits.maxStorageBufferRange &&
+                      CEIL_DIV(src0->ne[1], mmid_rows_wg) <= device->properties.limits.maxComputeWorkGroupCount[0];
+    if (!fits || (device->mmid_rows_mode <= 0 && n_ids > (uint64_t)ggml_vk_mmid_rows_max_rpe(src0->type) * src0->ne[2])) {
+        return nullptr;
+    }
+    return pipeline;
+}
+
 static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
@@ -10332,7 +10366,10 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         (y_decode_vector_uses_prealloc || get_misalign_bytes(ctx, src1) % (4 * ggml_type_size(src1->type)) == 0);
     // Stage B only when decode-vector is available and direct B reads would be misaligned.
     const bool y_decode_vector_staging = y_decode_vector_supported && !y_decode_vector_aligned;
-    const bool can_quantize_y = ggml_vk_can_use_mmq(ctx->device, dst);
+    // With few rows per expert the tiled matmuls are mostly padding, so use one lane per weight row instead.
+    // It takes the activations as q8_1 even where the tiled matmul of the type takes f16 (IQ types with coopmat1).
+    vk_pipeline rows_pipeline = ggml_vk_get_mmid_rows_pipeline(ctx->device, dst);
+    const bool can_quantize_y = rows_pipeline || ggml_vk_can_use_mmq(ctx->device, dst);
     // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
                               ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
@@ -10348,7 +10385,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const vk_pipeline & to_fp8 = fp8_quant.pipeline;
 
     const ggml_type quantize_type = to_fp8 ? GGML_TYPE_F8_E4M3 : can_quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type, dst->type,
+    const ggml_type y_kernel_type = rows_pipeline ? GGML_TYPE_Q8_1 : ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type, dst->type,
                                         ggml_prec_get_acc(dst), true, quantize_type, prefer_f16_b);
 
     const bool quantize_y_fp8 = y_kernel_type == GGML_TYPE_F8_E4M3;
@@ -10358,14 +10395,14 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const std::vector<vk_matmul_pipeline_pair>* mmp_map =
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), true, false, dst->type);
 
-    const bool qx_needs_dequant = mmp_map == nullptr || (x_non_contig && !quantize_y_fp8);
+    const bool qx_needs_dequant = !rows_pipeline && (mmp_map == nullptr || (x_non_contig && !quantize_y_fp8));
 
     if (qx_needs_dequant) {
         // dequant src0 to f16
         mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, f16_type, y_kernel_type, ggml_prec_get_acc(dst), true, false, dst->type);
     }
 
-    GGML_ASSERT(mmp_map != nullptr);
+    GGML_ASSERT(mmp_map != nullptr || rows_pipeline);
 
     // Coopmat2 MUL_MAT_ID BK specialization constants in ggml_vk_load_shaders are at most 64.
     const uint32_t y_staged_row_stride = ctx->device->coopmat2 && !quantize_y ? ggml_vk_align_size(ne10, 64) : ne10;
@@ -10386,16 +10423,8 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                         !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned;
 
     const uint32_t rows_per_expert = uint32_t(CEIL_DIV(nei0 * nei1, n_as));
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, aligned, true, false, rows_per_expert);
-
-    // With few rows per expert the tiled matmuls are mostly padding, so use one lane per weight row instead.
-    // That kernel writes f32 only and has no weight scale.
-    if (quantize_y && !qx_needs_dequant && dst->type == GGML_TYPE_F32 && ctx->device->pipeline_mmid_rows[src0->type] &&
-        ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
-        CEIL_DIV(ne01, mmid_rows_wg) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
-        (ctx->device->mmid_rows_mode > 0 || (nei0 * nei1) <= (uint64_t)ggml_vk_mmid_rows_max_rpe(src0->type) * n_as)) {
-        pipeline = ctx->device->pipeline_mmid_rows[src0->type];
-    }
+    vk_pipeline pipeline = rows_pipeline ? rows_pipeline :
+        ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, y_kernel_type, ne01, nei1, aligned, true, false, rows_per_expert);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
@@ -10615,8 +10644,8 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
     const uint64_t y_range = (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
-    // mul_mat_id_rows.comp reads q6_K as dwords, and an odd number of 210 byte blocks ends half way into one
-    if (pipeline == ctx->device->pipeline_mmid_rows[GGML_TYPE_Q6_K]) {
+    // mul_mat_id_rows.comp reads the blocks that are only 2-byte aligned as dwords, and an odd number of them ends half way into one
+    if (rows_pipeline && ggml_type_size(src0->type) % 4 != 0) {
         x_range = std::min<uint64_t>(ggml_vk_align_size(x_range, 4), d_X->size - x_buf_offset);
     }
 

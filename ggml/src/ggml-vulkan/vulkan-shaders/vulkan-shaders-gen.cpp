@@ -605,7 +605,8 @@ void process_shaders() {
         }
 
         // MUL_MAT_ID with few rows per expert
-        if (tname == "q4_k" || tname == "q5_k" || tname == "q6_k") {
+        if (tname == "q4_k" || tname == "q5_k" || tname == "q6_k" ||
+            tname == "iq3_s" || tname == "iq3_xxs" || tname == "iq2_s" || tname == "iq2_xs" || tname == "iq2_xxs") {
             string_to_spv("mul_mat_id_rows_" + tname + "_q8_1", "mul_mat_id_rows.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
         }
 
