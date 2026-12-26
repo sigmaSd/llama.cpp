@@ -2447,9 +2447,10 @@ static constexpr uint32_t matmul_fp16_vector_width = 8;
 static constexpr uint32_t mmid_rows_wg = 128;
 static constexpr uint32_t mmid_rows_tile = 16;
 
-// tuned on RDNA3.5; forced on an RTX 4070 SUPER it gave no consistent gain
+// measured on an integrated RDNA3.5 (Radeon 8060S) and a discrete RDNA3 (RX 7600 XT);
+// forced on an RTX 4070 SUPER it gave no consistent gain
 static bool ggml_vk_mmid_rows_default_on(const vk_device & device) {
-    return device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3 && device->uma;
+    return device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3;
 }
 
 // Max average rows per expert. The kernel reads the weights once per 16 rows, so the tiled matmul wins above this.
